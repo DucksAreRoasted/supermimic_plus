@@ -108,30 +108,65 @@ def landing_frames(heights, count):
   ]
 
 
-def initialize(runner, frame):
+def initialize(runner, frame, history_steps, snapshot):
   sim = runner.env.unwrapped
   sim.reset(seed=42)
   cmd = runner.motion_cmd
   ids = torch.arange(sim.num_envs, device=sim.device)
-  cmd.reset_to_frame(ids, frame)
+  cmd.reset_to_frame(ids, frame - history_steps)
   sim.scene.write_data_to_sim()
   sim.sim.forward()
   sim.sim.sense()
   cmd.update_relative_body_poses()
   obs = sim.observation_manager.compute(update_history=True)
-  state = obs["full_state"]
-  torch.testing.assert_close(state, state[:1].expand_as(state), atol=1e-6, rtol=0)
-  ctx = runner._sim_context.read(sim)
-  torch.testing.assert_close(ctx, ctx[:1].expand_as(ctx))
   runner.depth_memory.reset(torch.ones_like(ids, dtype=torch.bool))
   rep = runner._representation
-  runner._build_sim_obs_td(
-    rep.represent(state),
-    rep.extract_aux_state(state),
-    obs["actor"],
-    cmd.time_steps,
-    ctx,
-  )
+  ctx = runner._sim_context.read(sim)
+  torch.testing.assert_close(ctx, ctx[:1].expand_as(ctx))
+  images = []
+  for t in range(history_steps + 1):
+    state = obs["full_state"]
+    actor_obs = runner._build_sim_obs_td(
+      rep.represent(state),
+      rep.extract_aux_state(state),
+      obs["actor"],
+      cmd.time_steps,
+      ctx,
+    )
+    if snapshot is not None:
+      images.append(array(runner._camera_pixels[0]).copy())
+    if t < history_steps:
+      # All branches execute the first sensor's policy action during the approach.
+      action = (
+        runner.policy_learner.actor(actor_obs)[:1].expand(len(ids), -1).contiguous()
+      )
+      obs, _, term, trunc, _ = sim.step(action)
+      if (term | trunc).any():
+        return None
+  if history_steps:
+    # A common action history does not ensure identical GPU contact trajectories.
+    # Fork the actual physical decision state, including the solver warm start.
+    for key in ("qpos", "qvel", "act", "ctrl", "qacc_warmstart"):
+      field = getattr(sim.sim.data, key)
+      field.copy_(field[:1].clone().expand_as(field))
+    sim.sim.forward()
+    cmd.update_relative_body_poses()
+    state = sim.observation_manager.compute(update_history=True)["full_state"]
+  torch.testing.assert_close(state, state[:1].expand_as(state), atol=2e-5, rtol=1e-5)
+  if snapshot is not None:
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+      snapshot,
+      qpos=array(sim.sim.data.qpos[0]),
+      qvel=array(sim.sim.data.qvel[0]),
+      frames=np.arange(frame - history_steps, frame + 1),
+      camera=np.stack(images),
+      depth_map=array(runner.sim_depth.image[0]),
+      origin=array(runner.sim_depth.origin[0]),
+      previous_action=array(runner.action_manager.action[0]),
+      context=array(ctx[0]),
+    )
+  assert (cmd.time_steps == frame).all()
   rows = TensorDict(
     dict(
       state=state,
@@ -148,9 +183,11 @@ def initialize(runner, frame):
   return runner.wm_env.reset(rows[:1].expand(len(ids)).clone())
 
 
-def probe(runner, geo, ground, frame, side):
+def probe(runner, geo, ground, frame, side, history_steps=0, snapshot=None):
   sim, wm, motion = runner.env.unwrapped, runner.wm_env, runner.motion
-  obs = initialize(runner, frame)
+  obs = initialize(runner, frame, history_steps, snapshot)
+  if obs is None:
+    return []
   actor = runner.policy_learner.actor
   idx = actor.foot_depth_fusion.legs[side]
   n = len(CANDIDATES)
@@ -160,6 +197,7 @@ def probe(runner, geo, ground, frame, side):
   in_view = np.zeros(n, dtype=int)
   measured = np.zeros(n, dtype=int)
   rows = []
+  predicted_views = []
   old_pred = old_actual = None
   for step in range(1, max(HORIZONS) + 1):
     action = actor(obs)[:1].repeat(n, 1)
@@ -202,6 +240,19 @@ def probe(runner, geo, ground, frame, side):
     true_h = array(ground.height_at(sim.sim.data.site_xpos[:, geo.feet[side], :2]))
     for i, (feet, rot, origin) in enumerate(pred):
       forecast, visible = geo.forecast_height(meters[i], rot, origin, feet[side])
+      if history_steps:
+        # Ask earlier predicted cameras about this later foot position, including
+        # the expected touchdown region at step eight. Never use later frames.
+        estimates = [] if forecast is None else [forecast]
+        for earlier_meters, earlier_pred in predicted_views:
+          _, earlier_rot, earlier_origin = earlier_pred[i]
+          height, inside = geo.forecast_height(
+            earlier_meters[i], earlier_rot, earlier_origin, feet[side]
+          )
+          visible |= inside
+          if height is not None:
+            estimates.append(height)
+        forecast = float(np.median(estimates)) if estimates else None
       in_view[i] += visible
       known = bool(valid[0, i])
       measured[i] += known
@@ -227,6 +278,8 @@ def probe(runner, geo, ground, frame, side):
         if prev is not None and target_feet[1 - side, 2] < 0.025:
           cost += np.linalg.norm(pose[1 - side, :2] - prev[i, 1 - side, :2])
         scores[k, i] += cost
+    if history_steps:
+      predicted_views.append((meters, pred))
     old_pred, old_actual = pred_feet, actual_feet.copy()
     if step in HORIZONS:
       rows.append(
@@ -251,7 +304,15 @@ def main():
   p.add_argument("output", type=Path)
   p.add_argument("--windows", type=int, default=12)
   p.add_argument("--terrain-seed", type=int, default=1702)
+  p.add_argument(
+    "--history-steps",
+    type=int,
+    default=0,
+    help="Warm up the real depth map and query previous forecast views",
+  )
   a = p.parse_args()
+  if a.history_steps < 0:
+    p.error("history steps must be nonnegative")
   if a.windows < 1:
     p.error("windows must be positive")
   cfg = checkpoint_config(a.checkpoint)
@@ -315,19 +376,33 @@ def main():
     ground = TerrainObservation(ec.scene.spec_fn).to("cuda")
     starts = [0, *array(runner.motion.motion_ends).tolist()]
     results = []
+    skipped = []
     for i, name in enumerate(runner.motion.motion_names):
       start, end = starts[i : i + 2]
       windows = landing_frames(
         array(runner.future_feet.xyz[start:end, :, 2]), a.windows
       )
       for local, side in windows:
-        rows = probe(runner, geometry, ground, start + local, side)
-        results.extend(dict(motion=name, frame=local, foot=side, **row) for row in rows)
+        warmup = min(a.history_steps, local)
+        snapshot = (
+          a.output.with_suffix(".starts") / f"{name}-{local}.npz" if warmup else None
+        )
+        rows = probe(runner, geometry, ground, start + local, side, warmup, snapshot)
+        if not rows:
+          skipped.append(
+            dict(motion=name, frame=local, reason="terminated_during_approach")
+          )
+        results.extend(
+          dict(motion=name, frame=local, foot=side, history_steps=warmup, **row)
+          for row in rows
+        )
     report = dict(
       actor_sha256=file_hash(a.checkpoint / "actor.pt"),
       wm_sha256=file_hash(a.checkpoint / "world_model.pt"),
       terrain_seed=a.terrain_seed,
       candidates=CANDIDATES,
+      skipped=skipped,
+      requested_history_steps=a.history_steps,
       results=results,
     )
     a.output.parent.mkdir(parents=True, exist_ok=True)
