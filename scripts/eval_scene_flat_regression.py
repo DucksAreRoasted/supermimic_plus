@@ -34,7 +34,8 @@ from supermimic.tasks.walk_terrain import (
 def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save_starts=False,
              rough_scale=1.0, leg_ablation=None, base_terrain=None,
              camera_diagnostic=None, max_steps=None, rollout_probe=None,
-             direct_reference=False, action_controller=None, measure_stance_slip=False):
+             direct_reference=False, action_controller=None, measure_stance_slip=False,
+             matched_scene=False):
   if direct_reference and rough_seed is None:
     raise ValueError("A generated terrain reference requires its fixed terrain seed")
   cfg = load_env_cfg("SuperMimic-GenCoord-G1", play=True)
@@ -62,7 +63,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
 
       cfg.commands["motion"] = TerrainResetMotionCommandCfg.from_motion(cfg.commands["motion"])
     cfg.sim.mujoco.iterations = cfg.sim.mujoco.ls_iterations = 60
-  if runner.flat_depth_arm is not None:
+  if matched_scene or runner.flat_depth_arm is not None:
     cfg.scene.env_spacing = 0.0
     cfg.sim.mujoco.iterations = cfg.sim.mujoco.ls_iterations = 60
   cfg.seed = protocol["seed"]
@@ -394,6 +395,8 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       direct_reference=direct_reference,
       leg_ablation=leg_ablation,
       base_terrain=base_terrain,
+      env_spacing=cfg.scene.env_spacing,
+      solver_iterations=cfg.sim.mujoco.iterations,
       starts_sha256=hashlib.sha256(starts_file.read_bytes()).hexdigest(),
       mean_pelvis_xy_error_m=float((xy_error / counts).mean()),
       means={
@@ -416,6 +419,8 @@ if __name__ == "__main__":
   p.add_argument("--rough-scale", type=float, default=1.0)
   p.add_argument("--generated-reference-dir", type=Path,
                  help="Evaluate checksum-verified terrain-adapted clips without a second root-height reset")
+  p.add_argument("--matched-scene", action="store_true",
+                 help="Use the training origin and solver settings for both policies on flat and rough ground")
   p.add_argument("--measure-stance-slip", action="store_true")
   p.add_argument("--leg-ablation", choices=("on", "off"))
   p.add_argument("--base-terrain", choices=("on", "off"), help="Measure or zero only the Actor terrain input")
@@ -469,7 +474,7 @@ if __name__ == "__main__":
     rough_seed=a.rough_seed, save_starts=a.save_starts,
     rough_scale=a.rough_scale, leg_ablation=a.leg_ablation, base_terrain=a.base_terrain,
     direct_reference=a.generated_reference_dir is not None, max_steps=a.max_steps,
-    action_controller=controller, measure_stance_slip=a.measure_stance_slip,
+    action_controller=controller, measure_stance_slip=a.measure_stance_slip, matched_scene=a.matched_scene,
   )
   if controller is not None:
     with a.online_student_weights.open("rb") as source:

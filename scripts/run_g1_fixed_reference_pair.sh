@@ -43,7 +43,7 @@ for suite in lafan40_seed42 g1_moves_heldout6; do
   for terrain in flat 1702 1703 1704; do
     panel="$out/evaluation/$suite/$terrain"
     mkdir -p "$panel"
-    args=(--measure-stance-slip)
+    args=(--measure-stance-slip --matched-scene)
     if [[ $terrain != flat ]]; then args+=(--rough-seed "$terrain" --rough-scale 0.25); fi
     for arm in research official; do
       echo "evaluating $suite $terrain $arm" > "$out/status"
