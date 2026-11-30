@@ -101,9 +101,9 @@ def initial_parameter_hash(module, *, omit_waypoint_columns=False, exclude_prefi
   return digest.hexdigest()
 
 
-def protocol_clips(path):
+def protocol_clips(path, motion_dir=None):
   clips = json.loads(path.read_text())["clips"]
-  paths = [ROOT / c["path"] for c in clips]
+  paths = [ROOT / c["path"] if motion_dir is None else motion_dir / Path(c["path"]).name for c in clips]
   if len(paths) != 40 or len({p.stem for p in paths}) != 40:
     raise ValueError("Expected 40 distinct LAFAN motion clips")
   for p, entry in zip(paths, clips, strict=True):
@@ -200,17 +200,34 @@ def main():
   parser.add_argument("--joint-visual-dynamics", action="store_true")
   parser.add_argument("--rough-reference", choices=("off", "nominal", "camera", "oracle"), default="off",
                       help="Vertical ankle targets. nominal uses the same self-hit mask as camera/oracle with original targets.")
-  parser.add_argument("--camera-profile", choices=("pelvis","instinct"), default="pelvis")
+  parser.add_argument("--camera-profile", choices=("pelvis","instinct"))
   parser.add_argument("--vision-hidden-fusion", action="store_true")
   parser.add_argument("--detach-visual-state", action="store_true")
-  parser.add_argument("--imagined-vision", choices=("none", "render", "latent"), default="none")
+  parser.add_argument("--exploratory-policy", action="store_true", help="探索版算法: train the entire latent G1 policy from scratch on LAFAN40")
+  parser.add_argument("--imagined-vision", choices=("none", "render", "latent"))
   parser.add_argument("--lafan40-protocol", type=Path, help="Use all 40 checksum-verified clips, in protocol order")
+  parser.add_argument("--motion-dir", type=Path, help="Directory containing the original 40 protocol NPZ files")
   parser.add_argument("--seed", type=int, default=42)
   parser.add_argument("--expect-initial-hashes", type=Path,
                       help="Require these scratch parameter digests before collecting any data")
   parser.add_argument("--expect-control-hashes", type=Path,
                       help="Check shared scratch parameters against the run without root waypoints")
   args = parser.parse_args()
+  if args.exploratory_policy:
+    if args.vision_base_checkpoint:
+      parser.error("Exploratory training starts from scratch; omit --vision-base-checkpoint")
+    if args.generated_reference_dir or args.rough_reference != "off":
+      parser.error("Exploratory training uses original LAFAN40 references")
+    if args.imagined_vision not in (None, "latent") or args.hold_imagined_vision or args.flat_depth_arm:
+      parser.error("Exploratory training requires autoregressive latent vision")
+    args.imagined_vision = "latent"
+    args.actor_input = args.actor_input or "state1"
+    args.camera_profile = args.camera_profile or "instinct"
+    args.lafan40_protocol = args.lafan40_protocol or ROOT / "docs/experiments/lafan40_seed42.json"
+  args.imagined_vision = args.imagined_vision or "none"
+  args.camera_profile = args.camera_profile or "pelvis"
+  if args.motion_dir and (not args.lafan40_protocol or args.generated_reference_dir):
+    parser.error("--motion-dir requires an original LAFAN40 protocol")
   if min(args.iterations, args.batch, args.num_envs) < 1:
     parser.error("iterations, batch and num-envs must be positive")
   if args.policy_batch is not None and args.policy_batch < 1:
@@ -294,7 +311,7 @@ def main():
     cfg.run_name += "-reference-training"
   clips = None
   if args.lafan40_protocol and not args.generated_reference_dir:
-    clips = protocol_clips(args.lafan40_protocol)
+    clips = protocol_clips(args.lafan40_protocol, args.motion_dir)
     cfg.run_name = cfg.run_name.replace("rough7", "rough-lafan40")
     cfg.policy.horizon = 32
   if args.generated_reference_dir:
@@ -322,6 +339,9 @@ def main():
       if [Path(p).name for p in source["motion_files"]] != [p.name for p in clips]:
         raise ValueError("Base checkpoint motions differ from the requested LAFAN40 protocol")
     cfg.run_name = cfg.run_name.replace("-scratch-", "-from-base-")
+  cfg.exploratory_policy = args.exploratory_policy
+  if cfg.exploratory_policy:
+    cfg.run_name += "-exploratory"
   cfg.rough_reference = args.rough_reference
   if cfg.rough_reference != "off":
     cfg.run_name += f"-roughref-{cfg.rough_reference}"
@@ -354,9 +374,14 @@ def main():
       "terrain": probe_input(4, 15), "future_feet": probe_input(4, 2, 3, 9),
       "depth_tokens": probe_input(4, 49, 4), "camera_latent": probe_input(4, 32),
     }, batch_size=[4])
+    if cfg.exploratory_policy:
+      obs["preview_state"] = probe_input(4, runner._representation.rep_state_dim)
+      obs["preview_aux"] = torch.zeros(4, 7, device=runner.device)
+      obs["preview_aux"][:, 3] = 1
+      obs["preview_soles"] = torch.ones(4, 2, 5, 2, device=runner.device)
     with torch.no_grad():
       action = actor(obs).contiguous().cpu().numpy()
-    shared = dict(actor=initial_parameter_hash(actor, exclude_prefix=("visual_action.", "visual_hidden.")),
+    shared = dict(actor=initial_parameter_hash(actor, exclude_prefix=("visual_action.", "visual_hidden.", "exploratory_correction.")),
                   dynamics=initial_parameter_hash(runner._dynamics, exclude_prefix=("vision.", "visual_input.", "visual_delta.")),
                   critic=initial["critic"], action=hashlib.sha256(action.tobytes()).hexdigest())
     print(json.dumps({"shared_initialization": shared}), flush=True)

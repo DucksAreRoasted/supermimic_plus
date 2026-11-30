@@ -46,6 +46,7 @@ class MultiTaskWorldModelEnv(WorldModelEnv):
     vision: DepthVision | None = None,
   ) -> None:
     self.vision = vision
+    self.exploratory_policy = False
     self.hold_imagined_vision = False
     self.imagined_camera = None
     self.future_feet = None
@@ -143,6 +144,13 @@ class MultiTaskWorldModelEnv(WorldModelEnv):
         obs["terrain"] = patch
     if self.vision is not None:
       obs["camera_latent"] = self.camera_latent.detach()
+    if self.exploratory_policy:
+      from supermimic.tasks.exploratory_policy import add_exploration_observations
+
+      # Rough-terrain training colocates the parallel scenes (env_spacing=0).
+      origins = torch.zeros_like(self.aux_state[:, :3])
+      add_exploration_observations(obs, self.rep_state, self.aux_state, self.terrain_query,
+                                   self.motion, self.motion_times, origins)
     if self.use_root_waypoints:
       obs["root_waypoints"] = root_waypoints(self._wm_goal_obs)
     return obs

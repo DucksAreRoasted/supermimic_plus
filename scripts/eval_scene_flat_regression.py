@@ -18,7 +18,8 @@ from supermimic.representations import (
   extract_actor_goal,
   root_waypoints,
 )
-from supermimic.runners.supermimic_runner import build_actor
+from supermimic.runners.supermimic_runner import build_actor, build_dynamics
+from supermimic.tasks.exploratory_policy import add_exploration_observations
 from supermimic.scripts.train_utils import create_env
 from supermimic.tasks.depth_mimic import DepthMemory, walking_camera
 from supermimic.tasks.foot_depth_actor import FutureFeet, MeasuredPatch
@@ -128,12 +129,24 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
     world = SimpleNamespace(
       representation=representation, num_actions=29, num_goals=obs["goal"].shape[-1]
     )
+    ground = TerrainObservation(cfg.scene.spec_fn).to(device)
+    if runner.exploratory_policy:
+      bundle = torch.load(checkpoint / "world_model.pt", map_location=device, weights_only=True)
+      params = bundle["dynamics"]
+      representation.dt = sim.step_dt
+      world.sim_context = SimpleNamespace(mean=bundle["sim_context"]["mean"])
+      world.dynamics = build_dynamics(
+        runner, representation, 29, world.sim_context.mean.numel(),
+        params["action_scale"], params["action_offset"], ground, device,
+      ).eval()
+      world.dynamics.load_state_dict(params, strict=True)
+      del params, bundle
     actor = build_actor(runner, world, device).eval()
     actor.load_state_dict(
       torch.load(checkpoint / "actor.pt", map_location=device, weights_only=True)
     )
-    vision = None
-    if runner.imagined_vision != "none":
+    vision = world.dynamics.vision if runner.exploratory_policy else None
+    if vision is None and runner.imagined_vision != "none":
       from supermimic.tasks.imagined_vision import DepthVision
 
       vision = DepthVision(runner.imagined_vision, representation.rep_state_dim, 29, joint=runner.joint_visual_dynamics, camera_profile=runner.camera_profile).to(device).eval()
@@ -165,7 +178,6 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
         correction_sum.add_(delta.abs().mean(-1) * active)
         return output
       actor.foot_depth_fusion.register_forward_hook(measure_leg_delta)
-    ground = TerrainObservation(cfg.scene.spec_fn).to(device)
     if camera_cfg is not None:
       camera = sim.scene["walk_depth"]
       memory = DepthMemory(n, device, sim.step_dt, camera_cfg.pattern)
@@ -322,6 +334,9 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       if rollout_probe is not None:
         rollout_probe.record(t, active)
         rollout_probe.adapt(td, representation, motion.time_steps, aux)
+      if runner.exploratory_policy:
+        add_exploration_observations(td, rep, aux, patch, motion.motion,
+                                     motion.time_steps, sim.scene.env_origins)
       action = (actor(td) if action_controller is None else
                 action_controller.act(actor, td, representation, motion.time_steps, aux, active, t))
       action = torch.where(active[:, None], action, 0.0)

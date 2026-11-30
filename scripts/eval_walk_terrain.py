@@ -24,6 +24,7 @@ from supermimic.tasks.depth_mimic import (
   DepthTrackingController,
   walking_camera,
 )
+from supermimic.tasks.exploratory_policy import add_exploration_observations
 from supermimic.tasks.foot_depth_actor import (
   FutureFeet,
   MeasuredPatch,
@@ -434,6 +435,8 @@ def evaluate(args):
         if not depth:
           raise ValueError("The visual policy needs its real depth sensor")
         td["camera_latent"] = driver_wm.dynamics.vision.encode(ranges)
+      if actor_cfg.exploratory_policy:
+        add_exploration_observations(td, state, aux, patch, m.motion, m.time_steps, sim.scene.env_origins)
       actions = actor(td)
       if learned_fusion and t % 32 == 0:
         head = actor.foot_depth_fusion

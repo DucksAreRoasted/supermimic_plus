@@ -90,6 +90,8 @@ class BaseRunnerCfg:
   joint_visual_dynamics: bool = False
   camera_profile: Literal["pelvis", "instinct"] = "pelvis"
   vision_hidden_fusion: bool = False
+  exploratory_policy: bool = False
+  """探索版算法: nominal visual forecast plus a jointly trained leg correction."""
   hold_imagined_vision: bool = False
   terrain_curriculum: tuple[tuple[int, float], ...] = ()
   flat_depth_arm: Literal["base", "aux", "full"] | None = None
@@ -121,6 +123,11 @@ class BaseRunnerCfg:
   rough_reference: Literal["off", "nominal", "camera", "oracle"] = "off"
 
   def configure_terrain(self, env_cfg) -> None:
+    if self.exploratory_policy and (
+      self.imagined_vision != "latent" or self.hold_imagined_vision
+      or self.flat_depth_arm == "aux" or self.rough_reference != "off"
+    ):
+      raise ValueError("Exploratory policy requires live latent vision and raw motion references")
     if self.rough_reference != "off":
       from supermimic.tasks.rough_reference import configure_rough_rewards
 
@@ -335,6 +342,13 @@ def build_world_model(cfg: BaseRunnerCfg, env, device: str) -> WorldModel:
   terrain_query = TerrainObservation(course).to(device) if isinstance(course, WalkTerrain) else None
   if cfg.terrain_height and terrain_query is None:
     raise ValueError("Walking course missing from the simulator")
+  dynamics = build_dynamics(cfg, representation, num_actions, sim_ctx_dim, action_scale,
+                            action_offset, terrain_query, device)
+  return WorldModel(representation, dynamics, sim_context, num_goals, num_actions, terrain_query)
+
+
+def build_dynamics(cfg, representation, num_actions, sim_ctx_dim, action_scale,
+                   action_offset, terrain_query, device):
   dynamics = Dynamics(
     representation,
     num_actions,
@@ -360,14 +374,7 @@ def build_world_model(cfg: BaseRunnerCfg, env, device: str) -> WorldModel:
         dynamics.enable_joint_vision(LATENT_DIM)
       dynamics.to(device)
 
-  return WorldModel(
-    representation=representation,
-    dynamics=dynamics,
-    sim_context=sim_context,
-    num_goals=num_goals,
-    num_actions=num_actions,
-    terrain_query=terrain_query,
-  )
+  return dynamics
 
 
 def build_actor(
@@ -380,7 +387,12 @@ def build_actor(
     if cfg.actor_obs == "rep_state"
     else representation.proprio_obs_dim(wm.num_actions)
   )
-  actor = MultiEncoderAE(
+  actor_cls = MultiEncoderAE
+  if cfg.exploratory_policy:
+    from supermimic.tasks.exploratory_policy import ExploratoryActor, ExploratoryLegCorrection
+
+    actor_cls = ExploratoryActor
+  actor = actor_cls(
     obs_dim=obs_dim,
     action_dim=wm.num_actions,
     task_specs=resolve_task_specs(cfg.tasks, representation, wm.num_goals, device),
@@ -409,6 +421,14 @@ def build_actor(
         actor.visual_hidden = projection
       else:
         actor.visual_action = projection
+  if cfg.exploratory_policy:
+    if cfg.slot_mix.get("motion") != 1.0:
+      raise ValueError("Exploratory leg correction requires motion goals for all slots")
+    with torch.random.fork_rng(devices=[]):
+      actor.exploratory_correction = ExploratoryLegCorrection(
+        wm.dynamics, wm.sim_context.mean.numel(), cfg.history_length * obs_dim,
+        actor.task_specs[0].goal_dim, actor.foot_depth_fusion.legs,
+      ).to(device)
   if cfg.reference_residual_policy:
     return ReferenceResidualPolicy(
       actor,
@@ -471,6 +491,11 @@ class BaseRunner[CfgT: BaseRunnerCfg]:
     self.registry_name = registry_name
     self.device = device
 
+    if cfg.exploratory_policy and any(
+      getattr(cfg, field, None) is not None
+      for field in ("init_model_dir", "init_depth_adapter", "wandb_run_path")
+    ):
+      raise ValueError("Exploratory training starts from scratch; omit pretrained weights")
     self._init_common()
     self._init_policy()
     self._load_initial_model()
@@ -948,6 +973,7 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
       self.wm_env.rough_reference = self.rough_reference
       if self.cfg.cache_motion_reference:
         self.wm_env.reference_body_state = self.future_feet.body_state
+    self.wm_env.exploratory_policy = self.cfg.exploratory_policy
     self.wm_env.hold_imagined_vision = self.cfg.hold_imagined_vision
     if self.cfg.imagined_vision == "render":
       from supermimic.tasks.imagined_vision import ImaginedCamera
@@ -1080,6 +1106,11 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
           self.motion_cmd.rough_ankle_targets = (
             self.rough_reference.body_indices, now, (after - now) / self.env.unwrapped.step_dt
           )
+    if self.cfg.exploratory_policy:
+      from supermimic.tasks.exploratory_policy import add_exploration_observations
+
+      add_exploration_observations(obs, rep_state, aux_state, self.sim_depth, self.motion,
+                                   motion_times, self.env.unwrapped.scene.env_origins)
     if self.cfg.use_root_waypoints:
       full_goal, _ = self._representation.compute_wm_goal(self.motion, motion_times, aux_state)
       obs["root_waypoints"] = root_waypoints(full_goal)
