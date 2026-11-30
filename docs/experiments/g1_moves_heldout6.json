@@ -1,0 +1,53 @@
+{
+  "seed": 42,
+  "clips": [
+    {
+      "path": "data/g1-moves-50hz/B_HandsUp.npz",
+      "local_start": 0,
+      "frames": 368,
+      "sha256": "c3f7345a47f1bdb394f1367e5944c533cd28f100814d1f51afe904d8421bfb94",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/bonus/B_HandsUp/retarget/B_HandsUp.csv",
+      "source_sha256": "eb7c68c837e9e3729f399ea9f3c9a784a4a03c9caa3d91ff59eece0dd85ff55d"
+    },
+    {
+      "path": "data/g1-moves-50hz/B_SpiralDance.npz",
+      "local_start": 0,
+      "frames": 2390,
+      "sha256": "55d30f7560ca347698cbb8953d2ebeae052f903a752cd549899024b946fc31b6",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/dance/B_SpiralDance/retarget/B_SpiralDance.csv",
+      "source_sha256": "fd41f4c61a8f29e492239b5bb3d062bcc6b6a12e27b34d5732deb3afbde01a30"
+    },
+    {
+      "path": "data/g1-moves-50hz/B_StretchDance.npz",
+      "local_start": 0,
+      "frames": 2155,
+      "sha256": "17e1ceffde21211ae913c9e604676e2f49a167c4bcd22164436275cc58d66085",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/dance/B_StretchDance/retarget/B_StretchDance.csv",
+      "source_sha256": "b7361eb94b9038b5d19ac9dd4455e726d45688d1103efaa7353db50aa0fdeb17"
+    },
+    {
+      "path": "data/g1-moves-50hz/B_WiggleDance.npz",
+      "local_start": 0,
+      "frames": 1864,
+      "sha256": "e3494103f628291cc1c768fb63366f9bab9ce5ce6b3c414a7502ae4eb966ecf6",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/dance/B_WiggleDance/retarget/B_WiggleDance.csv",
+      "source_sha256": "8067a0004b848710fdf7463147a65853fd400bb14d289a3f24167e7d2ad92605"
+    },
+    {
+      "path": "data/g1-moves-50hz/J_Dance0_StepTouch.npz",
+      "local_start": 0,
+      "frames": 1624,
+      "sha256": "a368234fb4cc2c83df52f81776e61688b5ea4e98580d43ecaee71b5f55ee6190",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/dance/J_Dance0_StepTouch/retarget/J_Dance0_StepTouch.csv",
+      "source_sha256": "d821d4ce0623242965c1f153fc8f8e0fb306294d1c084535ef27d9a3d36322a0"
+    },
+    {
+      "path": "data/g1-moves-50hz/J_ShortDance16_JazzWalk.npz",
+      "local_start": 0,
+      "frames": 531,
+      "sha256": "16bdfb821cb6ae8c5359b6f559a851e3e5cc1c5182a1a8c40800c629abd1fd03",
+      "source": "https://huggingface.co/datasets/exptech/g1-moves/resolve/9ed267dcd6d1938e31eb4068dfead483b76f817c/dance/J_ShortDance16_JazzWalk/retarget/J_ShortDance16_JazzWalk.csv",
+      "source_sha256": "f8f61ea840a38da7a7c9ce468dcdf4643d47ad1e055e7292a278735e60ae1309"
+    }
+  ]
+}

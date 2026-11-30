@@ -34,7 +34,7 @@ from supermimic.tasks.walk_terrain import (
 def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save_starts=False,
              rough_scale=1.0, leg_ablation=None, base_terrain=None,
              camera_diagnostic=None, max_steps=None, rollout_probe=None,
-             direct_reference=False, action_controller=None):
+             direct_reference=False, action_controller=None, measure_stance_slip=False):
   if direct_reference and rough_seed is None:
     raise ValueError("A generated terrain reference requires its fixed terrain seed")
   cfg = load_env_cfg("SuperMimic-GenCoord-G1", play=True)
@@ -198,7 +198,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
     history = None
     slip_distance = torch.zeros_like(xy_error)
     stance_time = torch.zeros_like(xy_error)
-    measure_slip = (direct_reference or action_controller is not None
+    measure_slip = (measure_stance_slip or direct_reference or action_controller is not None
                     or (runner.flat_depth_arm is not None and rough_seed is None)
                     or leg_ablation is not None or base_terrain is not None)
     if measure_slip:
@@ -416,6 +416,7 @@ if __name__ == "__main__":
   p.add_argument("--rough-scale", type=float, default=1.0)
   p.add_argument("--generated-reference-dir", type=Path,
                  help="Evaluate checksum-verified terrain-adapted clips without a second root-height reset")
+  p.add_argument("--measure-stance-slip", action="store_true")
   p.add_argument("--leg-ablation", choices=("on", "off"))
   p.add_argument("--base-terrain", choices=("on", "off"), help="Measure or zero only the Actor terrain input")
   p.add_argument("--online-student-weights", type=Path, help="Apply a trained student to raw motion clips")
@@ -468,7 +469,7 @@ if __name__ == "__main__":
     rough_seed=a.rough_seed, save_starts=a.save_starts,
     rough_scale=a.rough_scale, leg_ablation=a.leg_ablation, base_terrain=a.base_terrain,
     direct_reference=a.generated_reference_dir is not None, max_steps=a.max_steps,
-    action_controller=controller,
+    action_controller=controller, measure_stance_slip=a.measure_stance_slip,
   )
   if controller is not None:
     with a.online_student_weights.open("rb") as source:

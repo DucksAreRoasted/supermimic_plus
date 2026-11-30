@@ -29,6 +29,7 @@ from supermimic.learners.policy_learner import (
 from supermimic.learners.sim_calibrated_learner import (
   SimulatorCalibratedActorCriticLearner,
 )
+from supermimic.learners.imagined_critic import ImaginedCriticLearner
 from supermimic.learners.twin_policy_learner import TwinActorCriticPolicyLearner
 from supermimic.learners.wm_learner import WorldModelLearner, WorldModelLearnerCfg
 from supermimic.mirror import joint_mirror_permutation, joint_mirror_signs
@@ -187,7 +188,8 @@ ActorCriticCfg = Annotated[
 @dataclass
 class SuperMimicRunnerCfg(BaseRunnerCfg):
   actor_microbatch_size: int | None = None
-  critic_variant: Literal["official", "twin", "sim-calibrated"] = "official"
+  critic_epochs: int = 2
+  critic_variant: Literal["official", "twin", "sim-calibrated", "imagined"] = "official"
   twin_actor_aggregation: Literal["mean", "min", "kappa"] = "mean"
   twin_aggregation_kappa: float = 0.0
   sim_calibration_weight: float = 0.1
@@ -975,13 +977,16 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         or self.cfg.slot_mix.get("motion") != 1.0 or self.cfg.actor_microbatch_size < 1
       ):
         raise ValueError("Actor microbatching supports motion-only sim-calibrated runs")
-      if self.cfg.critic_variant in {"official", "sim-calibrated"}:
+      if self.cfg.critic_variant in {"official", "sim-calibrated", "imagined"}:
         learner_cls = (
           SimulatorCalibratedActorCriticLearner
           if self.cfg.critic_variant == "sim-calibrated"
           else ActorCriticPolicyLearner
         )
         learner_kwargs = {}
+        if self.cfg.critic_variant == "imagined":
+          learner_cls = ImaginedCriticLearner
+          learner_kwargs["critic_epochs"] = self.cfg.critic_epochs
         if self.cfg.critic_variant == "sim-calibrated":
           learner_kwargs["sim_calibration_weight"] = self.cfg.sim_calibration_weight
           learner_kwargs["actor_microbatch_size"] = self.cfg.actor_microbatch_size
@@ -1191,7 +1196,7 @@ class SuperMimicRunner(BaseRunner[SuperMimicRunnerCfg]):
         self.depth_memory.reset(dones.bool())
       self._advance_sim_history(self._sim_proprio(next_obs), dones)
       self.logger.process_env_step(
-        rewards, dones.bool() if self.cfg.critic_variant == "sim-calibrated" else terminated, extras
+        rewards, dones.bool() if self.cfg.critic_variant in {"sim-calibrated", "imagined"} else terminated, extras
       )
       if self.cfg.failure_priority:
         self.replay_buffer.update_failure_priority(

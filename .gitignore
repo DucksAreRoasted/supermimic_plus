@@ -226,3 +226,6 @@ third_party/
 data/raw/lafan1/
 data/self_retarget_lafan1/
 data/self_retarget_lafan1_supermimic/
+
+data/g1-moves-raw/
+data/g1-moves-50hz/
