@@ -416,6 +416,11 @@ def main():
           reference=trial.issued,
           phase=trial.phases,
           floor_load=trial.floor_load,
+          **(
+            dict(measured_qpos=trial.measured_poses, tread_load=trial.loads)
+            if isinstance(trial, StairContactPreview)
+            else {}
+          ),
         )
         payload = dict(
           result=result,

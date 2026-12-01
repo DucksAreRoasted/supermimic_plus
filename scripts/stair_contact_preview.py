@@ -19,6 +19,7 @@ class StairContactPreview(StairReference):
     self.lookahead = 2
     self.residual = np.zeros(4)
     self.generated = []
+    self.measured_poses = []
     ik = self.ik
     ik.data.qpos[:] = ik.model.qpos0
     mujoco.mj_kinematics(ik.model, ik.data)
@@ -35,6 +36,12 @@ class StairContactPreview(StairReference):
       + np.linalg.norm(anchors("ankle_roll") - anchors("knee"), axis=1)
       - 0.012
     )
+
+  def record(self, step, active):
+    super().record(step, active)
+    pose = self.sim.sim.data.qpos[0].cpu().numpy().copy()
+    pose[:3] -= self.origin
+    self.measured_poses.append(pose)
 
   def foothold(self, nominal, foot, forward, min_z, max_z):
     lateral = np.array([-forward[1], forward[0]])
@@ -173,10 +180,11 @@ class StairContactPreview(StairReference):
     com[1:] += (time * np.exp(-time / 0.14))[:, None] * error
     return np.split(com[1:], np.cumsum(lengths)[:-1])
 
-  def make_sequence(self, events, goals, forward):
+  def make_sequence(self, events, goals, forward, lift=0.0):
     ik = self.ik
     q = self.sim.sim.data.qpos[0].cpu().numpy().astype(float).copy()
     q[:3] -= self.origin
+    q[2] += lift
     ik.data.qpos[:] = q
     mujoco.mj_kinematics(ik.model, ik.data)
     ankles = ik.data.xpos[ik.ankles].copy()
@@ -342,23 +350,33 @@ class StairContactPreview(StairReference):
     mujoco.mj_kinematics(ik.model, ik.data)
     return np.linalg.norm(pos - ik.data.xpos[body])
 
-  def on_platform(self):
-    if (self.contact_ticks < 3).any():
-      return False
-    loads = np.array(self.loads[-3:]).sum(1) + np.array(self.floor_load[-3:])
-    if (loads < 25).any():
-      return False
+  def splice_lift(self, foot, height):
     ik = self.ik
     ik.data.qpos[:] = self.sim.sim.data.qpos[0].cpu().numpy()
     ik.data.qpos[:3] -= self.origin
     mujoco.mj_kinematics(ik.model, ik.data)
-    sole = ik.sole_points().reshape(2, -1, 3)
-    z, known = self.sample(sole[:, :, :2])
-    return (
-      known.all()
-      and np.all(abs(z - self.top_height) < 0.018)
-      and np.all(abs(sole[:, :, 2].min(1) - self.top_height) < 0.012)
-    )
+    sole = ik.sole_points()[foot].reshape(-1, 3)
+    z, known = self.sample(sole[:, :2])
+    bottom = sole[:, 2].min()
+    if (
+      not known.all() or np.max(abs(z - height)) > 0.018 or abs(height - bottom) > 0.012
+    ):
+      return None
+    # Remove contact compression before turning the live sole into a fixed IK anchor.
+    return max(0.0, height + 0.002 - bottom)
+
+  def splice_clearance(self, poses):
+    ik = self.ik
+    soles = []
+    for q in poses:
+      ik.data.qpos[:] = q
+      mujoco.mj_kinematics(ik.model, ik.data)
+      soles.append(ik.sole_points().reshape(-1, 3))
+    soles = np.stack(soles)
+    height, known = self.sample(soles[..., :2])
+    if not known.any():
+      return None
+    return float(np.min(soles[..., 2] - height, where=known, initial=np.inf))
 
   def replan(self):
     log = dict(step=self.step, phase=float(self.clock), events=[])
@@ -375,7 +393,6 @@ class StairContactPreview(StairReference):
       self.generated.append(
         (self.step, self.leg_index, self.sequence.copy(), self.sequence_phases.copy())
       )
-      self.top_height = goals[-1][2]
       self.started = self.step
       log["events"] = [
         dict(land=e[0], side=e[1], point=g.tolist())
@@ -392,21 +409,27 @@ class StairContactPreview(StairReference):
         and abs(actual[2] - goal[2]) < 0.027
         and np.linalg.norm(actual[:2] - goal[:2]) < 0.16
       ):
+        lift = self.splice_lift(foot, goal[2])
         self.leg_index += 1
-        self.sequence, self.sequence_phases = self.make_sequence(
-          self.stair_events[self.leg_index :],
-          self.stair_goals[self.leg_index :],
-          self.forward,
-        )
-        self.started = self.step
-        self.generated.append(
-          (self.step, self.leg_index, self.sequence.copy(), self.sequence_phases.copy())
-        )
-        log["measured_touchdown"] = foot
-    if self.leg_index == 2 and self.step > self.started and self.on_platform():
-      self.settling = True
-    if self.settling:
-      return super().replan()
+        if lift is not None:
+          candidate, phases = self.make_sequence(
+            self.stair_events[self.leg_index :],
+            self.stair_goals[self.leg_index :],
+            self.forward,
+            lift,
+          )
+          clearance = self.splice_clearance(candidate)
+          log["splice_clearance_m"] = clearance
+          if clearance is not None and clearance >= -0.001:
+            self.sequence, self.sequence_phases = candidate, phases
+            self.started = self.step
+            self.generated.append(
+              (self.step, self.leg_index, candidate.copy(), phases.copy())
+            )
+            log["measured_touchdown"] = foot
+        log["splice_accepted"] = "measured_touchdown" in log
+    # Keep both final anchors fixed through the hold. Re-anchoring them every
+    # camera update would feed actual foot slip back into the reference.
     ids = np.minimum(
       self.step - self.started + np.arange(self.horizon), len(self.sequence) - 1
     )
