@@ -57,3 +57,5 @@ GRAFT 在冻结 tracker 的输出端学习下肢执行目标的残差，并把�
   --arms preview learned-preview \
   --reference-weights docs/experiments/stair_reference_30k/reference.pt
 ```
+
+全身时序网络、支撑力矩监督、单步与纯几何对照的后续实验见 [全身参考蒸馏](whole_body/README.md)。
