@@ -113,12 +113,16 @@ class StepTrenchTerrain(IrregularWalkTerrain):
   """Low platforms and narrow depressions interleaved with ordinary rough ground."""
 
   obstacle_scale: float = 1.0
-  floor: float = -0.12
+  trench_width: float = 0.24
+
+  @property
+  def floor(self):
+    return min(-0.12, -0.05 * self.obstacle_scale - 0.02)
 
   def bands(self):
     rng = np.random.default_rng(self.landscape_seed + 3100)
     centers = np.arange(-14.0, 14.1, 1.5) + rng.uniform(-0.22, 0.22, 19)
-    return [(float(c), 0.25 if i % 2 == 0 else 0.12,
+    return [(float(c), 0.25 if i % 2 == 0 else self.trench_width / 2,
              (0.05 if i % 2 == 0 else -0.05) * self.obstacle_scale)
             for i, c in enumerate(centers) if abs(c) > 0.45]
 

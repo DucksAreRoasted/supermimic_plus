@@ -25,6 +25,7 @@ def main():
   parser.add_argument("--iterations", type=int, default=40000)
   parser.add_argument("--obstacle-parent", type=Path)
   parser.add_argument("--obstacle-scale", type=float, default=1.0)
+  parser.add_argument("--trench-width", type=float, default=0.24)
   args = parser.parse_args()
   source = Path(upstream.__file__).resolve().parents[3]
   commit = subprocess.check_output(
@@ -52,7 +53,7 @@ def main():
     from supermimic.tasks.terrain_reset import TerrainResetMotionCommandCfg
     from supermimic.tasks.walk_terrain import StepTrenchTerrain
     env_cfg.scene.spec_fn = StepTrenchTerrain(height=.0225, lateral_height=.01, landscape_seed=1801,
-                                              obstacle_scale=args.obstacle_scale)
+                                              obstacle_scale=args.obstacle_scale, trench_width=args.trench_width)
     env_cfg.commands["motion"] = TerrainResetMotionCommandCfg.from_motion(env_cfg.commands["motion"])
   env_cfg.sim.mujoco.iterations = env_cfg.sim.mujoco.ls_iterations = 60
   env_cfg.sim.nconmax = max(env_cfg.sim.nconmax or 0, 256)
@@ -89,6 +90,7 @@ def main():
         module.load_state_dict(weights)
       parent_hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
   metadata = dict(
+    trench_width=args.trench_width,
     parent_hashes=parent_hashes, obstacle_scale=args.obstacle_scale if args.obstacle_parent else 0,
     commit=PIN,
     harness_commit=subprocess.check_output(

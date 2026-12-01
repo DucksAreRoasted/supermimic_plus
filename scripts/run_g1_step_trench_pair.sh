@@ -21,12 +21,14 @@ d["clips"]=[c for c in d["clips"] if Path(c["path"]).stem in {"walk1_subject1","
 assert len(d["clips"])==4
 Path(sys.argv[2]).write_text(json.dumps(d))
 PY
-scale=1
+scale=2
 pair_eval() {
   local folder=$1 protocol_path=$2 extra_steps=$3 seed=$4 obstacle=$5 increment=$6
   mkdir -p "$folder"
   for arm in research official; do
     echo "eval $folder $arm" >"$out/status"
+    local width=0.30
+    if [[ $obstacle == 3 ]]; then width=0.40; fi
     local ckpt
     if (( increment == 0 )); then
       ckpt=$(cat "$parents/$arm-formal/checkpoint")
@@ -37,18 +39,10 @@ pair_eval() {
     local extra=()
     if [[ $arm == research ]]; then extra+=(--save-starts); fi
     if ((extra_steps)); then extra+=(--max-steps "$extra_steps"); fi
-    PYTHONPATH="$repo/src:$repo/scripts" "$py" scripts/eval_scene_flat_regression.py "$ckpt" "$protocol_path" "$folder/starts.npz" "$folder/$arm.json" --rough-seed "$seed" --rough-scale .25 --obstacle-scale "$obstacle" --matched-scene --measure-stance-slip "${extra[@]}" >"$folder/$arm.log" 2>&1
+    PYTHONPATH="$repo/src:$repo/scripts" "$py" scripts/eval_scene_flat_regression.py "$ckpt" "$protocol_path" "$folder/starts.npz" "$folder/$arm.json" --rough-seed "$seed" --rough-scale .25 --trench-width "$width" --obstacle-scale "$obstacle" --matched-scene --measure-stance-slip "${extra[@]}" >"$folder/$arm.log" 2>&1
   done
 }
-pair_eval "$out/pilot" "$out/pilot.json" 1200 1800 1 0
-scale=$("$py" - "$out/pilot" <<'PY'
-import json,sys
-from pathlib import Path
-rows=[json.loads(p.read_text())["per_motion"] for p in [Path(sys.argv[1])/f"{a}.json" for a in ("official","research")]]
-rates=[sum(r["obstacle_bands_crossed"] for r in g)/max(1,sum(r["obstacle_bands_encountered"] for r in g)) for g in rows]
-print(1.5 if min(rates)>.95 and all(sum(r["obstacle_bands_encountered"] for r in g)>=4 for g in rows) else .6 if max(rates)<.20 and all(any(r["obstacle_bands_encountered"] for r in g) for g in rows) else 1.)
-PY
-)
+pair_eval "$out/pilot" "$out/pilot.json" 1200 1800 "$scale" 0
 echo "$scale" >"$out/obstacle_scale"
 for arm in research official; do
   mkdir "$out/$arm"
@@ -60,12 +54,13 @@ for arm in research official; do
     entry=train_g1_pinned_official.py
     export PYTHONPATH="$upstream/src"
   fi
-  "$py" "$repo/scripts/$entry" --obstacle-parent "$(cat "$parents/$arm-formal/checkpoint")" --obstacle-scale "$scale" --iterations 20000 >train.log 2>&1
+  "$py" "$repo/scripts/$entry" --obstacle-parent "$(cat "$parents/$arm-formal/checkpoint")" --trench-width 0.30 --obstacle-scale "$scale" --iterations 20000 >train.log 2>&1
 done
 cd "$repo"
 for increment in 0 5000 10000 20000; do
-  for seed in 1802 1803 1702; do
+  for seed in 1802 1803 1804 1702; do
     obstacle=$scale
+    if [[ $seed == 1804 ]]; then obstacle=3; fi
     if [[ $seed == 1702 ]]; then obstacle=0; fi
     pair_eval "$out/eval/$((40000+increment))/$seed" "$protocol" 0 "$seed" "$obstacle" "$increment"
   done

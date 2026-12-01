@@ -98,6 +98,7 @@ class BaseRunnerCfg:
   depth_fusion: Literal["none", "concat"] = "none"
   cache_motion_reference: bool = False
   obstacle_scale: float = 0.0
+  trench_width: float = 0.24
   terrain_landscape_seed: int | None = None
   residual_low_rank: int | None = None
   """Use low-rank factorized residual layers with this bottleneck rank."""
@@ -178,7 +179,7 @@ class BaseRunnerCfg:
     if self.terrain_landscape_seed is not None:
       terrain_args = dict(height=self.terrain_height, lateral_height=self.terrain_lateral_height,
                           landscape_seed=self.terrain_landscape_seed)
-      env_cfg.scene.spec_fn = (StepTrenchTerrain(**terrain_args, obstacle_scale=self.obstacle_scale)
+      env_cfg.scene.spec_fn = (StepTrenchTerrain(**terrain_args, obstacle_scale=self.obstacle_scale, trench_width=self.trench_width)
                                if self.obstacle_scale else IrregularWalkTerrain(**terrain_args))
       env_cfg.sim.nconmax = max(env_cfg.sim.nconmax or 0, 256)
       env_cfg.sim.njmax = max(env_cfg.sim.njmax or 0, 1024)

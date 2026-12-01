@@ -16,6 +16,7 @@ def main():
   parser.add_argument("--iterations", type=int, default=40000)
   parser.add_argument("--obstacle-parent", type=Path)
   parser.add_argument("--obstacle-scale", type=float, default=1.0)
+  parser.add_argument("--trench-width", type=float, default=0.24)
   args = parser.parse_args()
   configure_torch_backends()
   cfg = SuperMimicRunnerCfg(
@@ -43,6 +44,7 @@ def main():
   if args.obstacle_parent:
     cfg.init_model_dir = str(args.obstacle_parent.resolve())
     cfg.obstacle_scale = args.obstacle_scale
+    cfg.trench_width = args.trench_width
     cfg.terrain_landscape_seed = 1801
     cfg.terrain_height_reset = True
     cfg.save_interval = 5000

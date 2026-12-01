@@ -37,7 +37,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
              rough_scale=1.0, leg_ablation=None, base_terrain=None,
              camera_diagnostic=None, max_steps=None, rollout_probe=None,
              direct_reference=False, action_controller=None, measure_stance_slip=False,
-             matched_scene=False, obstacle_scale=0.0):
+             matched_scene=False, obstacle_scale=0.0, trench_width=0.24):
   if direct_reference and rough_seed is None:
     raise ValueError("A generated terrain reference requires its fixed terrain seed")
   cfg = load_env_cfg("SuperMimic-GenCoord-G1", play=True)
@@ -60,7 +60,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
   if rough_seed is not None:
     cfg.scene.spec_fn = IrregularWalkTerrain(height=0.09 * rough_scale, lateral_height=0.04 * rough_scale, landscape_seed=rough_seed)
     if obstacle_scale:
-      cfg.scene.spec_fn = StepTrenchTerrain(height=0.09 * rough_scale, lateral_height=0.04 * rough_scale, landscape_seed=rough_seed, obstacle_scale=obstacle_scale)
+      cfg.scene.spec_fn = StepTrenchTerrain(height=0.09 * rough_scale, lateral_height=0.04 * rough_scale, landscape_seed=rough_seed, obstacle_scale=obstacle_scale, trench_width=trench_width)
     cfg.scene.env_spacing = 0.0
     if not direct_reference:
       from supermimic.tasks.terrain_reset import TerrainResetMotionCommandCfg
@@ -231,12 +231,19 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       previous_side = torch.sign(sim.sim.data.qpos[:, :1] - bands[:, 0])
       entered = torch.zeros((n,len(bands)), device=device, dtype=torch.bool)
       crossed = torch.zeros_like(entered)
+      on_platform = torch.zeros_like(entered)
+      descended = torch.zeros_like(entered)
       first_entry = torch.full_like(counts, -1)
     for t in range(limit):
       if obstacle_scale:
         offset = sim.sim.data.qpos[:, :1] - bands[:, 0]
         inside = offset.abs() <= bands[:, 1]
         in_course = active & (sim.sim.data.qpos[:, 1].abs() < cfg.scene.spec_fn.half_width - .5)
+        # Platform entry/exit use projected pelvis position; a trench crossing
+        # requires leaving on the opposite side. Count distinct bands per clip.
+        platform_inside = inside & (bands[:, 2] > 0)
+        descended |= on_platform & ~inside & in_course[:, None]
+        on_platform = platform_inside & in_course[:, None]
         entered |= in_course[:,None] & inside
         first_entry = torch.where(in_course & inside.any(1) & (first_entry < 0), t, first_entry)
         side = torch.sign(offset)
@@ -397,7 +404,9 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
     ]
     if obstacle_scale:
       for i, row in enumerate(rows):
-        row.update(obstacle_bands_encountered=int(entered[i].sum()), obstacle_bands_crossed=int(crossed[i].sum()),
+        row.update(platforms_entered=int((entered[i] & (bands[:,2]>0)).sum()),
+                   platforms_exited=int(descended[i].sum()), trenches_encountered=int((entered[i] & (bands[:,2]<0)).sum()),
+                   trenches_crossed=int((crossed[i] & (bands[:,2]<0)).sum()), obstacle_bands_encountered=int(entered[i].sum()), obstacle_bands_crossed=int(crossed[i].sum()),
                    first_entry_frame=int(first_entry[i]), early_end_within_25_steps_of_first_entry=bool(
                      first_entry[i] >= 0 and not completed[i] and counts[i]-1-first_entry[i] <= 25))
     if measure_slip:
@@ -427,7 +436,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       checkpoint=str(checkpoint),
       actor_sha256=hashlib.sha256((checkpoint / "actor.pt").read_bytes()).hexdigest(),
       depth_input=("instinct_torso_camera" if runner.camera_profile == "instinct" else "noiseless_pelvis_camera") if camera_cfg is not None else None,
-      obstacle_scale=obstacle_scale,
+      obstacle_scale=obstacle_scale, trench_width=trench_width,
       completed=int(completed.sum()),
       motions=n,
       terrain_seed=rough_seed,
@@ -461,6 +470,7 @@ if __name__ == "__main__":
                  help="Evaluate checksum-verified terrain-adapted clips without a second root-height reset")
   p.add_argument("--matched-scene", action="store_true",
                  help="Use the training origin and solver settings for both policies on flat and rough ground")
+  p.add_argument("--trench-width", type=float, default=0.24)
   p.add_argument("--obstacle-scale", type=float, default=0.0)
   p.add_argument("--measure-stance-slip", action="store_true")
   p.add_argument("--leg-ablation", choices=("on", "off"))
@@ -471,8 +481,8 @@ if __name__ == "__main__":
                  help="Fade out the learned residual from half this planar error to this limit, in meters")
   p.add_argument("--max-steps", type=int, help="Limit the evaluation horizon for each clip")
   a = p.parse_args()
-  if a.obstacle_scale and (a.rough_seed is None or not 0 < a.obstacle_scale <= 2):
-    p.error("Obstacle evaluation needs a rough seed and scale in (0,2]")
+  if a.obstacle_scale and (a.rough_seed is None or not 0 < a.obstacle_scale <= 3):
+    p.error("Obstacle evaluation needs a rough seed and scale in (0,3]")
   if not np.isfinite(a.rough_scale) or a.rough_scale <= 0:
     p.error("rough-scale must be finite and positive")
   if a.max_steps is not None and a.max_steps <= 0:
@@ -517,7 +527,7 @@ if __name__ == "__main__":
     rough_seed=a.rough_seed, save_starts=a.save_starts,
     rough_scale=a.rough_scale, leg_ablation=a.leg_ablation, base_terrain=a.base_terrain,
     direct_reference=a.generated_reference_dir is not None, max_steps=a.max_steps,
-    action_controller=controller, measure_stance_slip=a.measure_stance_slip, matched_scene=a.matched_scene, obstacle_scale=a.obstacle_scale,
+    action_controller=controller, measure_stance_slip=a.measure_stance_slip, matched_scene=a.matched_scene, obstacle_scale=a.obstacle_scale, trench_width=a.trench_width,
   )
   if controller is not None:
     with a.online_student_weights.open("rb") as source:
