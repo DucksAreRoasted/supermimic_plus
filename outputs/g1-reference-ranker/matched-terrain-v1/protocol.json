@@ -1,0 +1,301 @@
+{
+  "commit": "613941472d3adf47e4bda73fd944eec03a57edc7",
+  "actor": "71a6ea1f092f23b8c049a6b903f7cef3b32e9d9aab19974fdda957756b81d664",
+  "scorer": "217313822db106a261d28101714b58abe1ab6cacbc693db11407a2856cae2057",
+  "seed_range": [
+    3101,
+    3228
+  ],
+  "design": "two existing diagnostic frames; two new clips median eligible event; analytical terrain bands only for stratification; two zero controls then 5 corrections per admitted decision",
+  "decision_gate": "continuous-v1",
+  "jobs": [
+    {
+      "motion": "run2_subject4",
+      "event": [
+        4284,
+        1,
+        4270,
+        4315,
+        4320
+      ],
+      "seed": 3162,
+      "nominal_bound_x": [
+        -5.492024403283356,
+        -5.305293851942752
+      ],
+      "nominal_signed_margin_cm": -8.65091339743076,
+      "stratum": "deepest_crossing",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "run2_subject4",
+      "event": [
+        4284,
+        1,
+        4270,
+        4315,
+        4320
+      ],
+      "seed": 3104,
+      "nominal_bound_x": [
+        -5.492024403283356,
+        -5.305293851942752
+      ],
+      "nominal_signed_margin_cm": 0.1333956023229277,
+      "stratum": "closest_to_boundary",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "run2_subject4",
+      "event": [
+        4284,
+        1,
+        4270,
+        4315,
+        4320
+      ],
+      "seed": 3134,
+      "nominal_bound_x": [
+        -5.492024403283356,
+        -5.305293851942752
+      ],
+      "nominal_signed_margin_cm": 6.753448733075373,
+      "stratum": "near_clear",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "run2_subject4",
+      "event": [
+        4284,
+        1,
+        4270,
+        4315,
+        4320
+      ],
+      "seed": 3219,
+      "nominal_bound_x": [
+        -5.492024403283356,
+        -5.305293851942752
+      ],
+      "nominal_signed_margin_cm": 27.356273052497393,
+      "stratum": "farthest",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "walk2_subject3",
+      "event": [
+        7889,
+        1,
+        7870,
+        7930,
+        7959
+      ],
+      "seed": 3134,
+      "nominal_bound_x": [
+        -1.5418580509292987,
+        -1.4458210600772492
+      ],
+      "nominal_signed_margin_cm": -1.0435227853549112,
+      "stratum": "deepest_crossing",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "walk2_subject3",
+      "event": [
+        7889,
+        1,
+        7870,
+        7930,
+        7959
+      ],
+      "seed": 3132,
+      "nominal_bound_x": [
+        -1.5418580509292987,
+        -1.4458210600772492
+      ],
+      "nominal_signed_margin_cm": -0.10362681717843714,
+      "stratum": "closest_to_boundary",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "walk2_subject3",
+      "event": [
+        7889,
+        1,
+        7870,
+        7930,
+        7959
+      ],
+      "seed": 3214,
+      "nominal_bound_x": [
+        -1.5418580509292987,
+        -1.4458210600772492
+      ],
+      "nominal_signed_margin_cm": 7.275964551900849,
+      "stratum": "near_clear",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "walk2_subject3",
+      "event": [
+        7889,
+        1,
+        7870,
+        7930,
+        7959
+      ],
+      "seed": 3114,
+      "nominal_bound_x": [
+        -1.5418580509292987,
+        -1.4458210600772492
+      ],
+      "nominal_signed_margin_cm": 42.71263670517118,
+      "stratum": "farthest",
+      "prior_diagnostic": true
+    },
+    {
+      "motion": "walk1_subject2",
+      "event": [
+        9450,
+        1,
+        9431,
+        9525,
+        9530
+      ],
+      "seed": 3194,
+      "nominal_bound_x": [
+        -7.612340096714685,
+        -7.416282760478985
+      ],
+      "nominal_signed_margin_cm": -7.871892955752902,
+      "stratum": "deepest_crossing",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "walk1_subject2",
+      "event": [
+        9450,
+        1,
+        9431,
+        9525,
+        9530
+      ],
+      "seed": 3199,
+      "nominal_bound_x": [
+        -7.612340096714685,
+        -7.416282760478985
+      ],
+      "nominal_signed_margin_cm": -0.24149010195193554,
+      "stratum": "closest_to_boundary",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "walk1_subject2",
+      "event": [
+        9450,
+        1,
+        9431,
+        9525,
+        9530
+      ],
+      "seed": 3110,
+      "nominal_bound_x": [
+        -7.612340096714685,
+        -7.416282760478985
+      ],
+      "nominal_signed_margin_cm": 6.777541197938763,
+      "stratum": "near_clear",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "walk1_subject2",
+      "event": [
+        9450,
+        1,
+        9431,
+        9525,
+        9530
+      ],
+      "seed": 3198,
+      "nominal_bound_x": [
+        -7.612340096714685,
+        -7.416282760478985
+      ],
+      "nominal_signed_margin_cm": 35.71822368560875,
+      "stratum": "farthest",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "run1_subject5",
+      "event": [
+        3589,
+        0,
+        3567,
+        3607,
+        3627
+      ],
+      "seed": 3217,
+      "nominal_bound_x": [
+        -5.304254481761344,
+        -5.1022424501727865
+      ],
+      "nominal_signed_margin_cm": -9.860737900606598,
+      "stratum": "deepest_crossing",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "run1_subject5",
+      "event": [
+        3589,
+        0,
+        3567,
+        3607,
+        3627
+      ],
+      "seed": 3215,
+      "nominal_bound_x": [
+        -5.304254481761344,
+        -5.1022424501727865
+      ],
+      "nominal_signed_margin_cm": -0.0032093577329028733,
+      "stratum": "closest_to_boundary",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "run1_subject5",
+      "event": [
+        3589,
+        0,
+        3567,
+        3607,
+        3627
+      ],
+      "seed": 3219,
+      "nominal_bound_x": [
+        -5.304254481761344,
+        -5.1022424501727865
+      ],
+      "nominal_signed_margin_cm": 7.051132875500876,
+      "stratum": "near_clear",
+      "prior_diagnostic": false
+    },
+    {
+      "motion": "run1_subject5",
+      "event": [
+        3589,
+        0,
+        3567,
+        3607,
+        3627
+      ],
+      "seed": 3129,
+      "nominal_bound_x": [
+        -5.304254481761344,
+        -5.1022424501727865
+      ],
+      "nominal_signed_margin_cm": 14.855742685528917,
+      "stratum": "farthest",
+      "prior_diagnostic": false
+    }
+  ]
+}
