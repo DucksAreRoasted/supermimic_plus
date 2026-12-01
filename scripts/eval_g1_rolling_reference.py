@@ -113,7 +113,7 @@ class RollingReference:
   def record(self, step, active):
     self.step = step
     self.contact = (
-      ((self.contacts[0].data.found > 0) | (self.contacts[1].data.found > 0))[
+      torch.stack([sensor.data.found > 0 for sensor in self.contacts]).any(0)[
         0, self.order
       ]
       .cpu()

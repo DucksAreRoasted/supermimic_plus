@@ -149,6 +149,7 @@ class TerrainObservation(nn.Module):
 
   def __init__(self, terrain: WalkTerrain):
     super().__init__()
+    self.box_stairs = terrain if isinstance(terrain, TwoStepTerrain) else None
     self.cell_size = terrain.cell_size
     self.half_width = terrain.half_width
     self.half_cells = terrain.half_cells
@@ -174,6 +175,8 @@ class TerrainObservation(nn.Module):
     )
 
   def height_at(self, xy: torch.Tensor) -> torch.Tensor:
+    if self.box_stairs is not None:
+      return self.box_stairs.height_at(xy)
     if self.grade:
       return self.grade * xy[..., 0]
     u = xy[..., 0] / self.cell_size + self.half_cells
@@ -220,3 +223,48 @@ class TerrainObservation(nn.Module):
   def features(self, root: torch.Tensor) -> torch.Tensor:
     """Use decimeters for network inputs; collision geometry stays in meters."""
     return self(root) * 10.0
+
+
+@dataclass(frozen=True)
+class TwoStepTerrain(WalkTerrain):
+  """Two box treads along the approach direction, including vertical risers."""
+
+  entry: tuple[float, float] = (0.8, 0.0)
+  heading: float = 0.0
+  rise: float = 0.08
+  tread: float = 0.36
+  platform: float = 3.0
+  half_width: float = 0.5
+
+  def __call__(self, spec):
+    plane = next(g for g in spec.geoms if g.type == mujoco.mjtGeom.mjGEOM_PLANE)
+    forward = np.array([np.cos(self.heading), np.sin(self.heading)])
+    for name, start, end, height in (
+      ("walking_surface", 0.0, self.tread, self.rise),
+      ("stair_top", self.tread, self.tread + self.platform, 2 * self.rise),
+    ):
+      xy = self.entry + (start + end) * 0.5 * forward
+      spec.worldbody.add_geom(
+        name=name,
+        type=mujoco.mjtGeom.mjGEOM_BOX,
+        pos=[*xy, height / 2],
+        size=[(end - start) / 2, self.half_width, height / 2],
+        quat=[np.cos(self.heading / 2), 0, 0, np.sin(self.heading / 2)],
+        group=plane.group,
+        contype=plane.contype,
+        conaffinity=plane.conaffinity,
+        friction=plane.friction,
+        condim=plane.condim,
+      )
+
+  def height_at(self, xy):
+    d = xy - xy.new_tensor(self.entry)
+    c, s = np.cos(self.heading), np.sin(self.heading)
+    along = d[..., 0] * c + d[..., 1] * s
+    across = -d[..., 0] * s + d[..., 1] * c
+    inside = (
+      (across.abs() <= self.half_width)
+      & (along >= 0)
+      & (along <= self.tread + self.platform)
+    )
+    return inside * self.rise * (1 + (along >= self.tread).to(xy.dtype))

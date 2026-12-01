@@ -37,7 +37,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
              rough_scale=1.0, leg_ablation=None, base_terrain=None,
              camera_diagnostic=None, max_steps=None, rollout_probe=None,
              direct_reference=False, action_controller=None, measure_stance_slip=False,
-             matched_scene=False, obstacle_scale=0.0, trench_width=0.24, decision_fork=None):
+             matched_scene=False, obstacle_scale=0.0, trench_width=0.24, decision_fork=None, scene_terrain=None):
   if direct_reference and rough_seed is None:
     raise ValueError("A generated terrain reference requires its fixed terrain seed")
   cfg = load_env_cfg("SuperMimic-GenCoord-G1", play=True)
@@ -67,6 +67,10 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
 
       cfg.commands["motion"] = TerrainResetMotionCommandCfg.from_motion(cfg.commands["motion"])
     cfg.sim.mujoco.iterations = cfg.sim.mujoco.ls_iterations = 60
+  if scene_terrain is not None:
+    if rough_seed is not None:
+      raise ValueError("Specify either an explicit scene or a rough seed")
+    cfg.scene.spec_fn = scene_terrain
   if matched_scene or runner.flat_depth_arm is not None:
     cfg.scene.env_spacing = 0.0
     cfg.sim.mujoco.iterations = cfg.sim.mujoco.ls_iterations = 60
