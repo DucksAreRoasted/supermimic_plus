@@ -19,6 +19,7 @@ from scipy.spatial.transform import Rotation
 from train_g1_online_terrain_ppo import CONTACTS, contact_config
 
 from supermimic.tasks.depth_mimic import DepthMemory, walking_camera
+from supermimic.tasks.self_depth import G1SelfDepth
 from supermimic.tasks.terrain_reference import TerrainLegReference
 
 SCENES = {"forward": 9121, "return": 9518, "backward": 9587, "slow_backward": 11650}
@@ -511,11 +512,18 @@ class RollingReference:
 class ProprioceptiveDepthMemory(DepthMemory):
   """Exclude likely self returns using only link poses and measured range points."""
 
+  self_mask = None
+  audit = None
+
   def update_cloud(self, cloud, valid, pos, quat):
     # Conservative body envelopes may discard ground close to a foot. Those
     # cells remain unknown; simulated ray-hit labels are never consulted.
     near_link = torch.cdist(cloud, self.links).amin(dim=-1) < 0.13
-    super().update_cloud(cloud, valid & self.fresh[:, None] & ~near_link, pos, quat)
+    legacy = valid & self.fresh[:, None] & ~near_link
+    accepted = legacy if self.self_mask is None else legacy & self.self_mask
+    if self.audit is not None:
+      self.audit(cloud, legacy, accepted)
+    super().update_cloud(cloud, accepted, pos, quat)
 
 
 class PhaseLockedReference(RollingReference):
@@ -526,6 +534,13 @@ class PhaseLockedReference(RollingReference):
     self.memory = ProprioceptiveDepthMemory(
       1, sim.device, sim.step_dt, walking_camera("instinct").pattern
     )
+    self.self_renderer = None
+    if getattr(self, "filter_self_depth", False):
+      cam = self.camera
+      self.self_renderer = G1SelfDepth(
+        sim.sim.mj_model, cam.ray_starts[0].cpu().numpy(), cam.ray_directions[0].cpu().numpy(),
+        cam.cfg.min_distance, cam.cfg.mesh_filter_epsilon, cam.cfg.mesh_filter_max_hops,
+      )
     self.original = command.motion
     # Small vertical corrections around each nominal leg pose. Precompute the
     # damped task Jacobian response using only the supplied motion and G1 model.
@@ -541,6 +556,15 @@ class PhaseLockedReference(RollingReference):
         self.response[i, side] = np.linalg.solve(J.T @ J + 0.002 * np.eye(6), J[:3].T)
 
   def observe_map(self, aux):
+    if self.self_renderer is not None and bool(self.camera.refresh_mask[0]):
+      data = self.camera.data
+      pose = Rotation.from_quat(data.quat_w_world[0].cpu().numpy(), scalar_first=True)
+      depth = self.self_renderer.predict(
+        self.sim.sim.data.qpos[0].cpu().numpy(), data.pos_w[0].cpu().numpy(), pose.as_matrix()
+      )
+      predicted = torch.as_tensor(depth, device=self.device, dtype=torch.float32)
+      measured = data.output["distance_to_image_plane"].reshape(1, -1)
+      self.memory.self_mask = self.self_renderer.keep(measured, predicted)
     self.memory.links = self.robot.data.body_link_pos_w
     self.memory.fresh = self.camera.refresh_mask
     self.camera.observe(self.memory, aux, terrain_only=False)

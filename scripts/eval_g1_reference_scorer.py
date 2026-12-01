@@ -19,6 +19,25 @@ from supermimic.tasks.walk_terrain import StepTrenchTerrain
 class LiveReference(ReferenceProbe):
   """Retain the conservative geometry veto for both nonzero selectors."""
 
+  def bind(self, sim, command, feet):
+    super().bind(sim, command, feet)
+    self.ray_counts = dict(
+      legacy_false_high=0, retained_false_high=0, legacy_edge=0, retained_edge=0
+    )
+    if getattr(self, "audit_edges", None) is not None:
+      self.memory.audit = self.count_rays
+
+  def count_rays(self, cloud, legacy, accepted):
+    if not bool(self.camera.refresh_mask[0]):
+      return
+    ids = self.camera._read_backend_hit_geom_ids().long()
+    static = (ids >= 0) & self.camera.static_geom[ids.clamp_min(0)]
+    high = (ids >= 0) & ~static & (cloud[..., 2] > self.origin[2] + 0.15)
+    edge = static & ((cloud[..., 0, None] - self.audit_edges).abs().amin(-1) <= 0.03)
+    for key, mask in (("legacy", legacy), ("retained", accepted)):
+      self.ray_counts[key + "_false_high"] += int((high & mask).sum())
+      self.ray_counts[key + "_edge"] += int((edge & mask).sum())
+
   def record(self, step, active):
     super().record(step, active)
     for key, (start, _, _, c) in self.moves.items():
@@ -101,6 +120,16 @@ def main():
     action="store_true",
     help="Detect nominal contacts from both ankle speed and sole height",
   )
+  p.add_argument(
+    "--paired-self-filter",
+    action="store_true",
+    help="Compare old/new maps for the same learned selector; audit ray retention",
+  )
+  p.add_argument(
+    "--self-depth-filter",
+    action="store_true",
+    help="Use mesh filtering with a legacy scorer",
+  )
   args = p.parse_args()
   bundle = torch.load(args.scorer, weights_only=True, map_location="cpu")
   if (
@@ -118,20 +147,37 @@ def main():
   rows = []
   for first in args.first:
     clip["local_start"] = first
-    for arm in ("original", "geometric", "learned"):
+    arms = (
+      ("legacy", "filtered")
+      if args.paired_self_filter
+      else ("original", "geometric", "learned")
+    )
+    for arm in arms:
       torch.manual_seed(42)
       probe = LiveReference(Path(clip["path"]), True)
       probe.first, probe.only, probe.forced, probe.map_seconds = first, None, 0, 0.8
       probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
       probe.kinematic_phase = args.kinematic_phase
-      probe.model = net if arm == "learned" else None
+      probe.filter_self_depth = (
+        arm == "filtered"
+        if args.paired_self_filter
+        else args.self_depth_filter or bundle.get("self_depth_filter", False)
+      )
+      if args.paired_self_filter:
+        terrain = StepTrenchTerrain(
+          landscape_seed=args.terrain_seed, obstacle_scale=2, trench_width=0.3
+        )
+        probe.audit_edges = torch.tensor(
+          [x + s * w for x, w, _ in terrain.bands() for s in (-1, 1)], device="cuda:0"
+        )
+      probe.model = net if arm in ("learned", "legacy", "filtered") else None
       probe.geometric = arm == "geometric"
       result = evaluate(
         args.checkpoint,
         manifest,
         args.output / f"start-{first}.npz",
         "cuda:0",
-        save_starts=arm == "original",
+        save_starts=arm == arms[0],
         rough_seed=args.terrain_seed,
         rough_scale=0.25,
         matched_scene=True,
@@ -154,6 +200,8 @@ def main():
       events = touchdown_margins(contacts, np.array(bounds), edges)
       row = dict(
         arm=arm,
+        self_depth_filter=probe.filter_self_depth,
+        ray_counts=probe.ray_counts,
         touchdown_events=events,
         early_contacts=len(probe.touch_phase),
         first=first,

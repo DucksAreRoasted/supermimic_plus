@@ -271,6 +271,7 @@ def sample(args):
         (
           r["actor"] != actor_sha
           or r.get("terrain_trajectory", False) != args.terrain_trajectory
+          or r.get("self_depth_filter", False) != args.self_depth_filter
         )
         for r in archived
       ):
@@ -294,6 +295,7 @@ def sample(args):
       clips=[dict(path=str(path), frames=170, local_start=48, sha256=digest(path))],
     )
     warm = ReferenceProbe(path, True)
+    warm.filter_self_depth = args.self_depth_filter
     warm.first, warm.only, warm.forced, warm.model, warm.map_seconds = (
       24,
       (-1, -1),
@@ -330,6 +332,7 @@ def sample(args):
     for idx in [*range(len(CANDIDATES)), 0]:
       torch.manual_seed(42)
       probe = ReferenceProbe(path, True)
+      probe.filter_self_depth = args.self_depth_filter
       probe.terrain_trajectory = args.terrain_trajectory
       probe.prior_map = prior
       offset = land - 60
@@ -401,6 +404,7 @@ def sample(args):
       ok = stable and margin is not None and margin >= 1 and unsupported <= 0.25
       rows.append(
         dict(
+          self_depth_filter=args.self_depth_filter,
           terrain_trajectory=args.terrain_trajectory,
           candidate=idx,
           x=dec["features"][idx],
@@ -429,6 +433,7 @@ def main():
   p.add_argument(
     "--lands", type=int, nargs="+", help="Replay these protocol landing frames"
   )
+  p.add_argument("--self-depth-filter", action="store_true")
   p.add_argument("--terrain-trajectory", action="store_true")
   p.add_argument("--count", type=int, default=8)
   p.add_argument(

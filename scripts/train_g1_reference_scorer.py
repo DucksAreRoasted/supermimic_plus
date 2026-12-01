@@ -123,6 +123,11 @@ def main():
   }
   if len(profiles) != 1:
     raise ValueError("Train and test must use the same trajectory generator")
+  filters = {
+    r.get("self_depth_filter", False) for group in train + test for r in group[-1]
+  }
+  if len(filters) != 1:
+    raise ValueError("Train and test must use the same depth filter")
   hashes = {r["actor"] for group in train + test for r in group[-1]}
   if len(hashes) != 1:
     raise ValueError("Expected a single frozen Actor")
@@ -135,6 +140,7 @@ def main():
   model = fit(train)
   torch.save(
     dict(
+      self_depth_filter=filters.pop(),
       terrain_trajectory=profiles.pop(),
       weights=model.state_dict(),
       actor=hashes.pop(),
