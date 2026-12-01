@@ -108,6 +108,36 @@ class IrregularWalkTerrain(WalkTerrain):
     ).astype(np.float32)
 
 
+@dataclass(frozen=True)
+class StepTrenchTerrain(IrregularWalkTerrain):
+  """Low platforms and narrow depressions interleaved with ordinary rough ground."""
+
+  obstacle_scale: float = 1.0
+  floor: float = -0.12
+
+  def bands(self):
+    rng = np.random.default_rng(self.landscape_seed + 3100)
+    centers = np.arange(-14.0, 14.1, 1.5) + rng.uniform(-0.22, 0.22, 19)
+    return [(float(c), 0.25 if i % 2 == 0 else 0.12,
+             (0.05 if i % 2 == 0 else -0.05) * self.obstacle_scale)
+            for i, c in enumerate(centers) if abs(c) > 0.45]
+
+  def surface(self):
+    z = np.maximum(super().surface(), 0)
+    x = np.arange(-self.half_cells, self.half_cells + 1) * self.cell_size
+    for center, half_width, delta in self.bands():
+      z[:, abs(x - center) <= half_width] += delta
+    # Blend the margins into the backing plane, including beyond the finite field.
+    y = np.linspace(-self.half_width, self.half_width, len(z))
+    edge = np.minimum((x[-1] - abs(x))[None,:], (self.half_width - abs(y))[:,None])
+    return (self.floor + np.clip(edge / 0.5, 0, 1) * (z - self.floor)).astype(np.float32)
+
+  def __call__(self, spec):
+    (plane,) = [g for g in spec.geoms if g.type == mujoco.mjtGeom.mjGEOM_PLANE]
+    plane.pos[2] = self.floor
+    super().__call__(spec)
+
+
 class TerrainObservation(nn.Module):
   """Query the same collision height field at a real or imagined root pose (wxyz)."""
 
@@ -119,6 +149,7 @@ class TerrainObservation(nn.Module):
     self.half_width = terrain.half_width
     self.half_cells = terrain.half_cells
     self.cross_slopes = bool(terrain.lateral_height)
+    self.floor = getattr(terrain, "floor", 0.0)
     self.grade = getattr(terrain, "grade", 0.0)
     grid = (
       torch.from_numpy(terrain.surface())
@@ -159,7 +190,7 @@ class TerrainObservation(nn.Module):
       high = torch.maximum(dx, dy)
       low = torch.minimum(dx, dy)
       h = (1 - high) * lower + (high - low) * mid + low * corner
-      return torch.where(inside, h.clamp_min(0.0), 0.0)
+      return torch.where(inside, h.clamp_min(self.floor), self.floor)
     profile = self.profile.to(dtype=xy.dtype)
     h = torch.lerp(profile[left], profile[left + 1], (u - left).clamp(0.0, 1.0))
     if self.cross_slopes:
@@ -172,7 +203,7 @@ class TerrainObservation(nn.Module):
         cross[bottom + 1],
         (v - bottom).clamp(0.0, 1.0),
       )
-    return torch.where(inside, h.clamp_min(0.0), 0.0)
+    return torch.where(inside, h.clamp_min(self.floor), self.floor)
 
   def forward(self, root: torch.Tensor) -> torch.Tensor:
     w, x, y, z = root[..., 3:7].unbind(-1)

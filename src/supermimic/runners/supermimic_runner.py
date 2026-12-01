@@ -43,7 +43,7 @@ from supermimic.runners.sim_calibration_window import SimulatorWindow
 from supermimic.sim_context import SimContext
 from supermimic.tasks.depth_mimic import DepthMemory, walking_camera
 from supermimic.tasks.foot_depth_actor import FootDepthFusion, FutureFeet, MeasuredPatch, file_hash
-from supermimic.tasks.walk_terrain import IrregularWalkTerrain, TerrainObservation, WalkTerrain
+from supermimic.tasks.walk_terrain import IrregularWalkTerrain, StepTrenchTerrain, TerrainObservation, WalkTerrain
 from supermimic.tasks.task_spec import (
   TasksCfg,
   build_actor_obs_td,
@@ -97,6 +97,7 @@ class BaseRunnerCfg:
   flat_depth_arm: Literal["base", "aux", "full"] | None = None
   depth_fusion: Literal["none", "concat"] = "none"
   cache_motion_reference: bool = False
+  obstacle_scale: float = 0.0
   terrain_landscape_seed: int | None = None
   residual_low_rank: int | None = None
   """Use low-rank factorized residual layers with this bottleneck rank."""
@@ -175,8 +176,10 @@ class BaseRunnerCfg:
       self.terrain_height, self.terrain_phase_cells, lateral_height=self.terrain_lateral_height
     )
     if self.terrain_landscape_seed is not None:
-      env_cfg.scene.spec_fn = IrregularWalkTerrain(height=self.terrain_height, lateral_height=self.terrain_lateral_height,
-                                                  landscape_seed=self.terrain_landscape_seed)
+      terrain_args = dict(height=self.terrain_height, lateral_height=self.terrain_lateral_height,
+                          landscape_seed=self.terrain_landscape_seed)
+      env_cfg.scene.spec_fn = (StepTrenchTerrain(**terrain_args, obstacle_scale=self.obstacle_scale)
+                               if self.obstacle_scale else IrregularWalkTerrain(**terrain_args))
       env_cfg.sim.nconmax = max(env_cfg.sim.nconmax or 0, 256)
       env_cfg.sim.njmax = max(env_cfg.sim.njmax or 0, 1024)
     env_cfg.scene.env_spacing = 0.

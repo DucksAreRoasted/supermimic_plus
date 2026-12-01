@@ -23,6 +23,8 @@ PIN = "5efbf114e11f725c31d83e217be987c13c0e4ce2"
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--iterations", type=int, default=40000)
+  parser.add_argument("--obstacle-parent", type=Path)
+  parser.add_argument("--obstacle-scale", type=float, default=1.0)
   args = parser.parse_args()
   source = Path(upstream.__file__).resolve().parents[3]
   commit = subprocess.check_output(
@@ -45,6 +47,13 @@ def main():
   env_cfg.scene.spec_fn = IrregularWalkTerrain(
     height=0.0225, lateral_height=0.01, landscape_seed=1701
   )
+  if args.obstacle_parent:
+    supermimic.tasks.__path__.append(str(ROOT / "src/supermimic/tasks"))
+    from supermimic.tasks.terrain_reset import TerrainResetMotionCommandCfg
+    from supermimic.tasks.walk_terrain import StepTrenchTerrain
+    env_cfg.scene.spec_fn = StepTrenchTerrain(height=.0225, lateral_height=.01, landscape_seed=1801,
+                                              obstacle_scale=args.obstacle_scale)
+    env_cfg.commands["motion"] = TerrainResetMotionCommandCfg.from_motion(env_cfg.commands["motion"])
   env_cfg.sim.mujoco.iterations = env_cfg.sim.mujoco.ls_iterations = 60
   env_cfg.sim.nconmax = max(env_cfg.sim.nconmax or 0, 256)
   env_cfg.sim.njmax = max(env_cfg.sim.njmax or 0, 1024)
@@ -68,7 +77,19 @@ def main():
   cfg.wm.batch_size = cfg.policy.batch_size = 2048
   env = create_env(env_cfg, 2048, "cuda:0")
   runner = upstream.SuperMimicRunner(env, cfg, task, device="cuda:0")
+  parent_hashes = {}
+  if args.obstacle_parent:
+    for module, filename in [(runner.policy_learner.actor, "actor.pt"),
+                             (runner.policy_learner.critic, "critic.pt"), (runner._wm, "world_model.pt")]:
+      path = args.obstacle_parent / filename
+      weights = torch.load(path, map_location="cuda:0", weights_only=True)
+      if filename == "world_model.pt":
+        module.load_bundle(weights)
+      else:
+        module.load_state_dict(weights)
+      parent_hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
   metadata = dict(
+    parent_hashes=parent_hashes, obstacle_scale=args.obstacle_scale if args.obstacle_parent else 0,
     commit=PIN,
     harness_commit=subprocess.check_output(
       ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
@@ -77,7 +98,7 @@ def main():
     seed=42,
     num_envs=2048,
     max_iterations=args.iterations,
-    terrain_seed=1701,
+    terrain_seed=1801 if args.obstacle_parent else 1701,
     motion_files=list(map(str, files)),
     critic_variant="official",
     run_name=cfg.run_name,
@@ -101,7 +122,7 @@ def main():
 
   def collect():
     nonlocal count
-    if count and count % 1000 == 0:
+    if count and count % (5000 if args.obstacle_parent else 1000) == 0:
       snapshot()
     count += 1
     return original_step()

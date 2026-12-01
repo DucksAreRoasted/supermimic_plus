@@ -14,6 +14,8 @@ from supermimic.runners.supermimic_runner import SuperMimicRunnerCfg
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--iterations", type=int, default=40000)
+  parser.add_argument("--obstacle-parent", type=Path)
+  parser.add_argument("--obstacle-scale", type=float, default=1.0)
   args = parser.parse_args()
   configure_torch_backends()
   cfg = SuperMimicRunnerCfg(
@@ -38,6 +40,13 @@ def main():
     save_interval=1000,
     log_interval=10,
   )
+  if args.obstacle_parent:
+    cfg.init_model_dir = str(args.obstacle_parent.resolve())
+    cfg.obstacle_scale = args.obstacle_scale
+    cfg.terrain_landscape_seed = 1801
+    cfg.terrain_height_reset = True
+    cfg.save_interval = 5000
+    cfg.run_name = "g1-step-trench-latent-2048"
   cfg.wm.batch_size = cfg.policy.batch_size = 2048
   cfg.return_sampler.focus_share = 0.4
   clips = protocol_clips(ROOT / "docs/experiments/lafan40_seed42.json")
