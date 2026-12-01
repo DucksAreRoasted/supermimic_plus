@@ -23,7 +23,21 @@ def main():
   parser.add_argument("output", type=Path)
   parser.add_argument("--epochs", type=int, default=450)
   parser.add_argument("--seed", type=int, default=42)
+  parser.add_argument(
+    "--momentum-loss",
+    action="store_true",
+    help="Fit the teacher's native-rate force and angular momentum as well as pose.",
+  )
   args = parser.parse_args()
+  if args.momentum_loss:
+    from probe_g1_terrain_reference import collision_scene
+    from stair_student_momentum import moment_error, momentum_maps
+
+    from supermimic.tasks.terrain_reference import TerrainLegReference
+
+    model, _ = collision_scene(42, flat=True)
+    ik = TerrainLegReference(model, None)
+  dynamics = []
   torch.manual_seed(args.seed)
   rng = np.random.default_rng(args.seed)
   device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -37,6 +51,10 @@ def main():
         raw, phase[: len(raw)], a["events"], a["goals"], a["legs"], 0.02
       )
       y = pose_edits(base, teacher, yaw, a["legs"])
+      if args.momentum_loss:
+        dynamics.append(
+          momentum_maps(ik, teacher, phase, a["events"], a["goals"], yaw, 0.02)
+        )
       group = file.name.split("_")[0]
       actors.add(str(a["actor"].item()))
       rows.append((group, x, y))
@@ -51,13 +69,17 @@ def main():
   length = max(len(r[1]) for r in rows)
 
   def pad(a):
-    return np.pad(a, ((0, length - len(a)), (0, 0)), mode="edge")
+    return np.pad(a, ((0, length - len(a)),) + ((0, 0),) * (a.ndim - 1), mode="edge")
 
   x = torch.tensor(np.stack([pad(r[1]) for r in rows]), device=device)
   y = torch.tensor(np.stack([pad(r[2]) for r in rows]), device=device)
   mask = torch.tensor(
     np.stack([np.arange(length) < len(r[1]) for r in rows]), device=device
   )
+  maps = [
+    torch.tensor(np.stack([pad(a) for a in group]), device=device)
+    for group in zip(*dynamics, strict=True)
+  ]
   model = StairCentroidalStudent(x.shape[-1]).to(device)
   model.mean.copy_(x[train][mask[train]].mean(0))
   model.scale.copy_(x[train][mask[train]].std(0).clamp_min(0.035))
@@ -65,18 +87,24 @@ def main():
   opt = torch.optim.AdamW(model.parameters(), lr=0.001)
 
   def loss(ids):
-    diff = (model(x[ids]) - y[ids]) / model.edit_scale
+    error = model(x[ids]) - y[ids]
+    diff = error / model.edit_scale
     sel = mask[ids]
-    return (
+    cost = (
       F.smooth_l1_loss(diff[sel], torch.zeros_like(diff[sel]), beta=0.2)
       + 0.25 * diff.diff(dim=1)[sel[:, 1:]].abs().mean()
     )
+
+    if args.momentum_loss:
+      cost = cost + moment_error(error, *(m[ids] for m in maps), sel, 0.02)
+    return cost
 
   args.output.mkdir(parents=True, exist_ok=True)
   manifest = dict(
     commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
     seed=args.seed,
     epochs=args.epochs,
+    momentum_loss=args.momentum_loss,
     actor_sha256=actors.pop(),
     training_windows=len(train),
     validation_windows=len(valid),

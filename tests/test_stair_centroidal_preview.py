@@ -61,3 +61,30 @@ def test_student_features_are_invariant_to_horizontal_world_frame():
   )
   np.testing.assert_allclose(x, y, atol=1e-6)
   np.testing.assert_allclose(pose_edits(base, base, yaw, legs), 0.0, atol=1e-8)
+
+
+def test_horizontal_acceleration_changes_support_moment(monkeypatch):
+  import torch
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stair_student_momentum import moment_error
+
+  t = torch.arange(9, dtype=torch.float64) * 0.02
+  error = (0.5 * 1.5 * t.square()).view(1, -1, 1)
+  jac = torch.zeros(1, len(t), 3, 1, dtype=t.dtype)
+  jac[:, :, 0] = 1
+  force = torch.zeros(1, len(t), 3, dtype=t.dtype)
+  force[:, :, 2] = 9.81
+  lever = torch.zeros_like(force)
+  lever[:, :, 2] = 0.8
+  loss = moment_error(
+    error,
+    jac,
+    torch.zeros_like(jac),
+    force,
+    lever,
+    torch.ones(1, len(t), dtype=torch.bool),
+    0.02,
+  )
+  expected = (0.8 * 1.5 - 9.81 * error[:, 2:-2]).abs().mean() / (2 * 9.81)
+  torch.testing.assert_close(loss, expected)
