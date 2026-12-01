@@ -39,12 +39,7 @@ class LiveReference(ReferenceProbe):
       self.ray_counts[key + "_false_high"] += int((high & mask).sum())
       self.ray_counts[key + "_edge"] += int((edge & mask).sum())
 
-  def record(self, step, active):
-    super().record(step, active)
-    for key, (start, _, _, c) in self.moves.items():
-      side, land = key
-      if start < self.phase < land and self.contact[side] and np.any(c[:3]):
-        self.touch_phase.setdefault(key, self.phase)
+  brake_at_contact = True
 
   def horizontal_offsets(self, ids):
     first_new = len(self.decisions)
@@ -146,7 +141,9 @@ def main():
   ):
     raise ValueError("Scorer must match its frozen Actor and candidate set")
   net = Scorer(
-    len(bundle["weights"]["mean"]), force_labels=bundle.get("force_labels", False)
+    len(bundle["weights"]["mean"]),
+    force_labels=bundle.get("force_labels", False),
+    predict_landing=bundle.get("predict_landing", False),
   )
   if args.compare_rules and (args.paired_self_filter or not net.force_labels):
     p.error("--compare-rules requires force labels and a fixed depth filter")
@@ -170,6 +167,7 @@ def main():
       torch.manual_seed(42)
       probe = LiveReference(Path(clip["path"]), True)
       probe.first, probe.only, probe.forced, probe.map_seconds = first, None, 0, 0.8
+      probe.predict_landing = net.predict_landing
       probe.force_labels = net.force_labels
       probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
       probe.kinematic_phase = args.kinematic_phase

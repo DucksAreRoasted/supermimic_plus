@@ -10,6 +10,7 @@ import torch
 from eval_g1_foothold_pair import GeometryProbe
 from eval_g1_rolling_reference import digest
 from eval_scene_flat_regression import evaluate
+from g1_decision_fork import DecisionFork
 from probe_g1_ankle_optimization import geometry
 from probe_g1_terrain_reference import poses_from_clip
 from render_g1_foothold_pair import sole_bounds, touchdown_margins
@@ -49,8 +50,14 @@ class ReferenceProbe(GeometryProbe):
       for sensor in cfg.scene.sensors[-2:]:
         sensor.fields = ("found", "force")
 
+  brake_at_contact = False
+
   def record(self, step, active):
     super().record(step, active)
+    if self.brake_at_contact:
+      for (side, land), (start, _, _, c) in self.moves.items():
+        if start < self.phase < land and self.contact[side] and np.any(c[:3]):
+          self.touch_phase.setdefault((side, land), self.phase)
     if getattr(self, "force_labels", False):
       # MuJoCo reports the wrench exerted by primary (foot) on secondary (floor).
       ground_on_feet = -sum(
@@ -151,6 +158,7 @@ class ReferenceProbe(GeometryProbe):
   def describe(self, side, land, start, end, release):
     frames = np.array([start + (land - start) // 2, land, min(end - 1, land + 4)])
     rows = []
+    self.landing_centers = []
     for c in CANDIDATES:
       moves = {**self.moves, (side, land): (start, end, release, c)}
       poses = self.window(frames, moves)
@@ -159,6 +167,25 @@ class ReferenceProbe(GeometryProbe):
       rot = self.rot[land, side]
       center = sole.mean(1)
       xy = center[-2, :2] + self.origin[:2] + self.pelvis[:2] - self.raw[self.phase, :2]
+      self.landing_centers.append(xy.copy())
+      tracking = []
+      if getattr(self, "predict_landing", False):
+        # Footprint labels and tracking errors share planar reference-foot axes.
+        forward = rot[:2, 0] / np.linalg.norm(rot[:2, 0])
+        self.landing_axes = np.stack((forward, [-forward[1], forward[0]]))
+        current = self.actual[side] - self.pelvis
+        desired = self.xyz[self.phase, side] - self.raw[self.phase, :3]
+        velocity = (
+          self.robot.data.body_link_lin_vel_w[0, self.body_ids[side]].cpu().numpy()
+        )
+        tracking = np.r_[
+          self.landing_axes @ (current - desired)[:2],
+          current[2] - desired[2],
+          self.landing_axes @ velocity[:2],
+          velocity[2],
+          self.contact,
+          forward,
+        ]
       offsets = (
         np.array(
           [[x, y, 0] for x in (-0.15, -0.075, 0, 0.075, 0.15) for y in (-0.07, 0, 0.07)]
@@ -176,6 +203,7 @@ class ReferenceProbe(GeometryProbe):
           side,
           land - self.phase,
           (ref[-2] - self.raw[self.phase, :3]),
+          tracking,
           np.where(visible, heights, 0),
           visible,
         ]
@@ -262,7 +290,26 @@ def events_for(clip, model, seed, n):
   )
 
 
+def repeat_agrees(first, second):
+  if any(first[k] != second[k] for k in ("ok", "scrape", "support_ok", "survived")):
+    return False
+  a, b = first["support_frame"], second["support_frame"]
+  if a is None or b is None:
+    return a is b
+  return (
+    abs(a - b) <= 2
+    and abs(first["support_margin_cm"] - second["support_margin_cm"]) <= 2.5
+  )
+
+
 def sample(args):
+  forked = getattr(args, "continuous_fork", False)
+  if forked and not (
+    args.force_labels and args.self_depth_filter and args.terrain_trajectory
+  ):
+    raise ValueError(
+      "Continuous forks require the filtered map, terrain trajectory and force labels"
+    )
   manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
   (clip,) = [c for c in manifest["clips"] if Path(c["path"]).stem == args.motion]
   actor_sha = digest(args.checkpoint / "actor.pt")
@@ -288,6 +335,20 @@ def sample(args):
     folder = args.output / f"{args.motion}-{args.seed}-{land}"
     folder.mkdir(parents=True, exist_ok=True)
     label_path = folder / "labels.json"
+    if forked:
+      settings = dict(
+        actor=actor_sha,
+        clip=clip["sha256"],
+        seed=args.seed,
+        event=[land, side, takeoff, end, release],
+        protocol="continuous-v1",
+      )
+      config_path = folder / "protocol.json"
+      if config_path.exists() and json.loads(config_path.read_text()) != settings:
+        raise ValueError(f"Incompatible fork protocol in {folder}")
+      config_path.write_text(json.dumps(settings))
+      if (folder / "rejected.json").exists() and not label_path.exists():
+        continue
     if label_path.exists():
       archived = json.loads(label_path.read_text())
       if len(archived) != len(CANDIDATES) + 1 or any(
@@ -295,6 +356,7 @@ def sample(args):
           r["actor"] != actor_sha
           or r.get("terrain_trajectory", False) != args.terrain_trajectory
           or r.get("self_depth_filter", False) != args.self_depth_filter
+          or r.get("continuous_fork", False) != forked
           or ("scrape" in r) != args.force_labels
         )
         for r in archived
@@ -318,7 +380,11 @@ def sample(args):
       manifest,
       clips=[dict(path=str(path), frames=170, local_start=48, sha256=digest(path))],
     )
+    snapshot_path = folder / "decision.npz"
     warm = ReferenceProbe(path, True)
+    warm.force_labels = forked
+    warm.terrain_trajectory = forked
+    warm.predict_landing = forked
     warm.filter_self_depth = args.self_depth_filter
     warm.first, warm.only, warm.forced, warm.model, warm.map_seconds = (
       24,
@@ -327,9 +393,16 @@ def sample(args):
       None,
       0.8,
     )
+    source_event = (side, takeoff - land + 60, 60, end - land + 60, release - land + 60)
+    capture = DecisionFork(snapshot_path, capture=True) if forked else None
+    if forked:
+      warm.only = (side, 60)
+      warm.source_event = source_event
     clip_cfg = protocol["clips"][0]
     clip_cfg["local_start"] = 24
     warm_start = folder / "approach.npz"
+    if forked:
+      torch.manual_seed(42)
     evaluate(
       args.checkpoint,
       protocol,
@@ -341,27 +414,40 @@ def sample(args):
       matched_scene=True,
       obstacle_scale=2,
       trench_width=0.3,
-      max_steps=24,
+      max_steps=25 if forked else 24,
+      decision_fork=capture,
       leg_ablation="on",
       rollout_probe=warm,
     )
+    if forked and len(warm.frames) < 25:
+      (folder / "rejected.json").write_text(
+        json.dumps({"reason": "approach terminated", "steps": len(warm.frames)})
+      )
+      continue
+    warm_obs = warm.initial_obs if forked else None
+    warm_features = warm.decisions[0]["features"] if forked else None
+    snapshot_sha = digest(snapshot_path) if forked else None
     clip_cfg["local_start"] = 48
     prior = {k: getattr(warm.memory, k).clone() for k in ("age", "x", "y", "z")}
     prior["tick"] = warm.memory.tick
-    warm_steps = len(warm.frames)
+    warm_steps = 24 if forked else len(warm.frames)
     prior["tick"] += 24 - warm_steps
     del warm
     rows = []
     initial = None
-    for idx in [*range(len(CANDIDATES)), 0]:
+    order = (
+      [0, 0, *range(1, len(CANDIDATES))] if forked else [*range(len(CANDIDATES)), 0]
+    )
+    for trial, idx in enumerate(order):
       torch.manual_seed(42)
       probe = ReferenceProbe(path, True)
       probe.force_labels = args.force_labels
       probe.filter_self_depth = args.self_depth_filter
       probe.terrain_trajectory = args.terrain_trajectory
-      probe.prior_map = prior
-      offset = land - 60
-      probe.source_event = (side, takeoff - offset, 60, end - offset, release - offset)
+      probe.prior_map = None if forked else prior
+      probe.predict_landing = forked
+      probe.brake_at_contact = forked
+      probe.source_event = source_event
       probe.first, probe.only, probe.forced, probe.model, probe.map_seconds = (
         48,
         (side, 60),
@@ -370,6 +456,7 @@ def sample(args):
         0.8,
       )
       start_path = folder / "starts.npz"
+      restore = DecisionFork(snapshot_path, capture=False) if forked else None
       result = evaluate(
         args.checkpoint,
         protocol,
@@ -382,17 +469,27 @@ def sample(args):
         obstacle_scale=2,
         trench_width=0.3,
         max_steps=52,
+        decision_fork=restore,
         leg_ablation="on",
         rollout_probe=probe,
       )
+      if warm_obs is not None:
+        np.testing.assert_allclose(probe.initial_obs, warm_obs, atol=1e-5, rtol=0)
       if initial is None:
         initial = probe.initial_obs
       np.testing.assert_allclose(probe.initial_obs, initial, atol=1e-5, rtol=0)
       (dec,) = probe.decisions
+      if forked:
+        np.testing.assert_allclose(dec["features"], warm_features, atol=1e-5, rtol=0)
+        if idx == 0:
+          np.testing.assert_allclose(
+            capture.first_action, restore.first_action, atol=1e-5, rtol=0
+          )
       q, raw, target, contacts = map(np.asarray, zip(*probe.frames, strict=True))
       if args.keep_traces:
+        branch = (len(CANDIDATES) if trial == 1 else idx) if forked else trial
         np.savez_compressed(
-          folder / f"branch-{len(rows):02d}.npz",
+          folder / f"branch-{branch:02d}.npz",
           q=q,
           raw=raw,
           target=target,
@@ -406,12 +503,14 @@ def sample(args):
             else {}
           ),
         )
+      centers = []
       bounds = []
       overhang = []
       for pose in q:
         probe.ik.data.qpos[:] = pose
         mujoco.mj_kinematics(probe.ik.model, probe.ik.data)
         pts = probe.ik.sole_points()
+        centers.append(pts[side].mean(axis=(0, 1))[:2])
         bounds.append(sole_bounds(probe.ik, pts[..., :2]))
         z = height.height_at(
           torch.tensor(pts[side, ..., :2], dtype=torch.float32)
@@ -462,6 +561,28 @@ def sample(args):
           len(q) == 52 and not result["per_motion"][0]["termination_terms"],
         )
         rows[-1].update(measured, body_weight_n=probe.body_weight_n)
+        if forked:
+          frame = measured["support_frame"]
+          offset_xy = (
+            None
+            if frame is None
+            else (
+              probe.landing_axes @ (centers[frame] - probe.landing_centers[idx])
+            ).tolist()
+          )
+          rows[-1].update(
+            continuous_fork=True, landing_offset_m=offset_xy, decision_sha=snapshot_sha
+          )
+          if trial == 1 and not repeat_agrees(*rows):
+            (folder / "rejected.json").write_text(
+              json.dumps({"reason": "zero controls differ", "controls": rows})
+            )
+            break
+    if forked:
+      if len(rows) != len(order):
+        continue
+      rows.append(rows.pop(1))
+      (folder / "rejected.json").unlink(missing_ok=True)
     tmp = folder / "labels.tmp"
     tmp.write_text(json.dumps(rows))
     tmp.replace(label_path)
@@ -485,6 +606,11 @@ def main():
   )
   p.add_argument("--self-depth-filter", action="store_true")
   p.add_argument("--terrain-trajectory", action="store_true")
+  p.add_argument(
+    "--continuous-fork",
+    action="store_true",
+    help="Restore measured walking state and gate labels on duplicate zero controls",
+  )
   p.add_argument("--count", type=int, default=8)
   p.add_argument(
     "--keep-traces",

@@ -37,7 +37,7 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
              rough_scale=1.0, leg_ablation=None, base_terrain=None,
              camera_diagnostic=None, max_steps=None, rollout_probe=None,
              direct_reference=False, action_controller=None, measure_stance_slip=False,
-             matched_scene=False, obstacle_scale=0.0, trench_width=0.24):
+             matched_scene=False, obstacle_scale=0.0, trench_width=0.24, decision_fork=None):
   if direct_reference and rough_seed is None:
     raise ValueError("A generated terrain reference requires its fixed terrain seed")
   cfg = load_env_cfg("SuperMimic-GenCoord-G1", play=True)
@@ -235,6 +235,8 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       descended = torch.zeros_like(entered)
       first_entry = torch.full_like(counts, -1)
     for t in range(limit):
+      if decision_fork is not None and t == decision_fork.tick:
+        history = decision_fork.exchange(sim, motion, camera, memory, rollout_probe, obs, history)
       if obstacle_scale:
         offset = sim.sim.data.qpos[:, :1] - bands[:, 0]
         inside = offset.abs() <= bands[:, 1]
@@ -366,6 +368,8 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       action = (actor(td) if action_controller is None else
                 action_controller.act(actor, td, representation, motion.time_steps, aux, active, t))
       action = torch.where(active[:, None], action, 0.0)
+      if decision_fork is not None and t == decision_fork.tick:
+        decision_fork.first_action = action.detach().cpu().numpy().copy()
       obs, reward, terminated, truncated, _ = sim.step(action)
       ended = sim.termination_manager.get_term("motion_end")
       done = terminated | truncated

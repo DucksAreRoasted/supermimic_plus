@@ -43,7 +43,16 @@ def groups(path):
     if [r["candidate"] for r in records] != [*range(len(CANDIDATES)), 0]:
       raise ValueError(f"Incomplete intervention set in {file}")
     x = torch.tensor([r["x"] for r in records[:-1]], dtype=torch.float32)
-    with np.load(file.parent / "starts.npz") as initial:
+    forked = records[0].get("continuous_fork", False)
+    start_file = "decision.npz" if forked else "starts.npz"
+    if forked:
+      import hashlib
+
+      with (file.parent / start_file).open("rb") as stream:
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+      if any(r.get("decision_sha") != checksum for r in records):
+        raise ValueError(f"Decision state mismatch in {file}")
+    with np.load(file.parent / start_file) as initial:
       x = torch.from_numpy(
         body_features(x.numpy(), initial["qpos"][0], initial["qvel"][0])
       )
@@ -54,6 +63,20 @@ def groups(path):
   if not output:
     raise ValueError(f"No labeled decision states in {path}")
   return output
+
+
+def landing_targets(records):
+  # Missing support supervises its probability only, never a fictitious XY or time.
+  return [
+    [0, 0, 0, 0]
+    if r["support_frame"] is None
+    else [
+      1,
+      (r["support_frame"] - r["x"][20]) / 10,
+      *[v / 0.10 for v in r["landing_offset_m"]],
+    ]
+    for r in records[:-1]
+  ]
 
 
 def fit(train):
@@ -69,17 +92,30 @@ def fit(train):
       [[[r["scrape"], r["support_ok"]] for r in g[-1][:-1]] for g in train],
       dtype=x.dtype,
     )
-  model = Scorer(x.shape[-1], force_labels=force_labels)
+  landing = train[0][-1][0].get("continuous_fork", False)
+  if landing:
+    targets = torch.tensor([landing_targets(g[-1]) for g in train], dtype=x.dtype)
+    loaded = targets[..., 0].bool()
+  model = Scorer(x.shape[-1], force_labels=force_labels, predict_landing=landing)
   model.mean.copy_(x.mean((0, 1)))
   model.std.copy_(x.flatten(0, 1).std(0).clamp_min(0.02))
   opt = torch.optim.AdamW(model.parameters(), lr=0.002, weight_decay=0.01)
   for _ in range(160):
-    outputs = model(x)
+    if landing:
+      outputs, predicted = model(x, with_landing=True)
+    else:
+      outputs = model(x)
     logits, scores = outputs[..., :-1], outputs[..., -1]
     if not force_labels:
       logits = logits.squeeze(-1)
     delta = scores[:, :, None] - scores[:, None, :]
     loss = F.binary_cross_entropy_with_logits(logits, labels)
+    if landing:
+      loss = loss + F.binary_cross_entropy_with_logits(
+        predicted[..., 0], targets[..., 0]
+      )
+      if loaded.any():
+        loss = loss + F.smooth_l1_loss(predicted[loaded][:, 1:], targets[loaded][:, 1:])
     if better.any():
       loss = loss + F.softplus(-delta[better]).mean()
     opt.zero_grad()
@@ -108,11 +144,29 @@ def report(model, test):
         brier = (outputs[:, :2].sigmoid() - targets).square().mean(0)
       else:
         brier = (outputs[:, 0].sigmoid() - ok).square().mean()
+    landing_metrics = {}
+    if model.predict_landing:
+      with torch.no_grad():
+        _, predictions = model(x, with_landing=True)
+      targets = torch.tensor(landing_targets(records), dtype=x.dtype)
+      valid = targets[:, 0].bool()
+      landing_metrics = dict(
+        time_abs_ticks=(
+          10 * (predictions[valid, 1] - targets[valid, 1]).abs()
+        ).tolist(),
+        nominal_time_abs_ticks=(10 * targets[valid, 1].abs()).tolist(),
+        xy_error_cm=(
+          10 * (predictions[valid, 2:] - targets[valid, 2:]).norm(dim=-1)
+        ).tolist(),
+        nominal_xy_error_cm=(10 * targets[valid, 2:].norm(dim=-1)).tolist(),
+        support_probability=predictions[:, 0].sigmoid().tolist(),
+      )
     pairs = u[:, None] - u[None, :] > noise
     concordant = (scores[:, None] > scores[None, :]) & pairs
     stats.append(
       dict(
         group=name,
+        **landing_metrics,
         comparable_pairs=int(pairs.sum()),
         correctly_ordered=int(concordant.sum()),
         brier=brier.tolist(),
@@ -175,7 +229,11 @@ def main():
   schemas = {"scrape" in r for g in train + test for r in g[-1]}
   if len(schemas) != 1:
     raise ValueError("Incompatible landing label schemas")
+  fork_modes = {r.get("continuous_fork", False) for g in train + test for r in g[-1]}
+  if len(fork_modes) != 1:
+    raise ValueError("Cannot mix continuous forks and nominal resets")
   config = dict(
+    continuous_fork=next(iter(fork_modes)),
     commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
     actor=next(iter(hashes)),
     seed=42,
@@ -194,6 +252,7 @@ def main():
   torch.save(
     dict(
       force_labels=model.force_labels,
+      predict_landing=model.predict_landing,
       self_depth_filter=filters.pop(),
       terrain_trajectory=profiles.pop(),
       weights=model.state_dict(),

@@ -90,3 +90,45 @@ def test_outcome_only_ablation_keeps_visibility_and_geometric_eligibility():
   assert select(model, x, np.arange(6) != 2, outcome_only=True) == 0
   x[0, -15:] = 0
   assert select(model, x, outcome_only=True) == 0
+
+
+def test_missing_support_has_no_position_target_and_zero_control_gate(monkeypatch):
+  from pathlib import Path
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from score_g1_reference import repeat_agrees
+  from train_g1_reference_scorer import landing_targets
+
+  row = dict(
+    ok=False,
+    scrape=False,
+    support_ok=False,
+    survived=True,
+    support_frame=None,
+    support_margin_cm=None,
+  )
+  assert repeat_agrees(row, row)
+  loaded = dict(
+    row,
+    support_frame=15,
+    support_margin_cm=3,
+    x=[0] * 20 + [12],
+    landing_offset_m=[0.05, -0.10],
+  )
+  assert not repeat_agrees(row, loaded)
+  assert not repeat_agrees(loaded, dict(loaded, support_frame=18))
+  assert not repeat_agrees(loaded, dict(loaded, support_margin_cm=6))
+  np.testing.assert_allclose(
+    landing_targets([row, loaded, row]), [[0, 0, 0, 0], [1, 0.3, 0.5, -1]]
+  )
+
+
+def test_landing_predictions_condition_scores_and_respect_visibility():
+  torch.manual_seed(42)
+  model = Scorer(70, force_labels=True, predict_landing=True)
+  inputs = torch.randn(6, 70)
+  scores, prediction = model(inputs, with_landing=True)
+  assert prediction.shape == (6, 4)
+  assert torch.autograd.grad(scores.sum(), prediction)[0].abs().sum() > 0
+  inputs[:, -15:] = 0
+  assert select(model, inputs.numpy()) == 0
