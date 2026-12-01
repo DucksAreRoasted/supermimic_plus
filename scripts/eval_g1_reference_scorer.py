@@ -15,7 +15,12 @@ from render_g1_foothold_pair import sole_bounds, touchdown_margins
 from score_g1_reference import ReferenceProbe
 
 from supermimic.tasks.landing_labels import landing_labels
-from supermimic.tasks.reference_scorer import CANDIDATES, Scorer
+from supermimic.tasks.reference_scorer import (
+  CANDIDATES,
+  Scorer,
+  body_features,
+  observed_candidates,
+)
 from supermimic.tasks.walk_terrain import StepTrenchTerrain, TerrainObservation
 
 
@@ -42,6 +47,48 @@ class LiveReference(ReferenceProbe):
       self.ray_counts[key + "_edge"] += int((edge & mask).sum())
 
   brake_at_contact = True
+
+  def describe(self, side, land, start, end, release):
+    features = super().describe(side, land, start, end, release)
+    if getattr(self, "project_foot", False):
+      self.projected_choices = self.project_choices(
+        features, side, land, start, end, release
+      )
+    return features
+
+  @torch.no_grad()
+  def project_choices(self, features, side, land, start, end, release):
+    data = self.sim.sim.data
+    x = body_features(features, data.qpos[0].cpu().numpy(), data.qvel[0].cpu().numpy())
+    scores, prediction = self.model(torch.from_numpy(x), with_landing=True)
+    visible = observed_candidates(features)
+    choices = []
+    for idx, (c, p) in enumerate(zip(CANDIDATES, prediction.numpy(), strict=True)):
+      if not visible[idx] or (idx and p[0] < 0):
+        continue
+      onset = int(np.clip(land + np.rint(10 * p[1]), start + 1, start + 24))
+      ids = np.minimum(onset + np.array([0, 3, 5]), len(self.raw) - 1)
+      moves = {**self.moves, (side, land): (start, end, release, c)}
+      sole = self.footprint(self.window(ids, moves), side)
+      center = self.landing_centers[idx] + self.landing_axes.T @ (0.1 * p[2:])
+      sole[..., :2] += center - sole[0, :, :2].mean(axis=0)
+      tier, _, measured_edge = self.assess_support(sole)
+      if idx == 0:
+        # A missing patch alone is never evidence for moving the reference.
+        if tier >= 1 or not measured_edge:
+          break
+      elif tier >= 1:
+        choices.append((tier, float(scores[idx, -1]), idx))
+    if not visible[0]:
+      return []
+    return [c[2] for c in sorted(choices, reverse=True)]
+
+  def choose(self, features, eligible=None):
+    if not getattr(self, "project_foot", False):
+      return super().choose(features, eligible)
+    return next(
+      (i for i in self.projected_choices if eligible is None or eligible[i]), 0
+    )
 
   def horizontal_offsets(self, ids):
     first_new = len(self.decisions)
@@ -140,6 +187,11 @@ def main():
     action="store_true",
     help="Share the walking decision state across two raw controls and the learned selector",
   )
+  p.add_argument(
+    "--compare-projected-foot",
+    action="store_true",
+    help="Also check the predicted loaded footprint on the measured map",
+  )
   args = p.parse_args()
   bundle = torch.load(args.scorer, weights_only=True, map_location="cpu")
   if (
@@ -156,6 +208,10 @@ def main():
     p.error("--compare-rules requires force labels and a fixed depth filter")
   if args.continuous_fork and (args.paired_self_filter or args.compare_rules):
     p.error("Continuous validation compares two raw controls and the learned selector")
+  if args.compare_projected_foot and not (args.continuous_fork and net.predict_landing):
+    p.error(
+      "Projected-foot comparison requires continuous forks and landing predictions"
+    )
   net.load_state_dict(bundle["weights"])
   net.eval()
   manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
@@ -219,6 +275,8 @@ def main():
         continue
       clip["local_start"] = first + capture.tick
       arms = ("original", "original_repeat", "learned")
+      if args.compare_projected_foot:
+        arms += ("projected",)
     if args.compare_rules:
       arms = ("original", "learned", "outcome_only")
     for arm in arms:
@@ -230,6 +288,7 @@ def main():
         0,
         0.8,
       )
+      probe.project_foot = arm == "projected"
       probe.predict_landing = net.predict_landing
       probe.force_labels = net.force_labels
       probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
@@ -248,7 +307,9 @@ def main():
         )
       probe.outcome_only = arm == "outcome_only"
       probe.model = (
-        net if arm in ("learned", "legacy", "filtered", "outcome_only") else None
+        net
+        if arm in ("learned", "legacy", "filtered", "outcome_only", "projected")
+        else None
       )
       probe.geometric = arm == "geometric"
       restore = (

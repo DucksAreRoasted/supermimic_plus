@@ -132,3 +132,51 @@ def test_landing_predictions_condition_scores_and_respect_visibility():
   assert torch.autograd.grad(scores.sum(), prediction)[0].abs().sum() > 0
   inputs[:, -15:] = 0
   assert select(model, inputs.numpy()) == 0
+
+
+def test_projected_selector_uses_predicted_centers_and_preserves_unknown(monkeypatch):
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from eval_g1_reference_scorer import LiveReference
+
+  class Predicted(torch.nn.Module):
+    def forward(self, x, *, with_landing=False):
+      assert with_landing
+      values = x.new_zeros((len(x), 4))
+      values[:, 0] = 1
+      values[3, 1:3] = x.new_tensor([0.2, 1.0])
+      return x.new_zeros((len(x), 3)), values
+
+  probe = object.__new__(LiveReference)
+  probe.model = Predicted()
+  probe.raw = np.zeros((40, 36))
+  probe.landing_axes = np.eye(2)
+  probe.landing_centers = np.zeros((len(CANDIDATES), 2))
+  probe.moves = {}
+  probe.project_foot = True
+  data = SimpleNamespace(qpos=torch.zeros(1, 36), qvel=torch.zeros(1, 35))
+  data.qpos[:, 3] = 1
+  probe.sim = SimpleNamespace(sim=SimpleNamespace(data=data))
+  sample_times = []
+
+  def window(ids, moves):
+    sample_times.append(ids.tolist())
+    return np.zeros((3, 4, 3))
+
+  probe.window = window
+  probe.footprint = lambda poses, side: poses
+  probe.assess_support = lambda sole: (
+    (2, 1, False) if sole[0, :, 0].mean() > 0.09 else (0, 1, True)
+  )
+  x = np.zeros((6, 54), np.float32)
+  x[:, -15:] = 1
+  probe.projected_choices = probe.project_choices(x, 0, 12, 0, 24, 35)
+  assert sample_times[3] == [14, 17, 19]
+  assert probe.choose(x) == 3
+  assert probe.choose(x, np.arange(6) != 3) == 0
+  probe.assess_support = lambda sole: (-2, 0.5, False)
+  assert not probe.project_choices(x, 0, 12, 0, 24, 35)
+  x[0, -15:] = 0
+  assert not probe.project_choices(x, 0, 12, 0, 24, 35)
