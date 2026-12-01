@@ -16,6 +16,11 @@ dependencies = [
     "viser>=1.0.24",
 ]
 
+[project.optional-dependencies]
+stair-preview = [
+    "osqp>=1.1,<2",
+]
+
 [tool.uv.sources]
 mjlab = { path = "../mjlab_research", editable = true }
 

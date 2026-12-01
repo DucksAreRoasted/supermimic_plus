@@ -411,6 +411,12 @@ class StairContactPreview(StairReference):
       ):
         lift = self.splice_lift(foot, goal[2])
         self.leg_index += 1
+        # The previous plan may already be holding its final pose while the
+        # robot catches up. Reusing an elapsed event would move the foot over
+        # 20 ticks with the mocap clock frozen or running backwards.
+        if self.stair_events[self.leg_index][0] <= self.clock:
+          lift = None
+          log["expired_touchdown_phase"] = True
         if lift is not None:
           candidate, phases = self.make_sequence(
             self.stair_events[self.leg_index :],

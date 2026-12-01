@@ -14,11 +14,18 @@ from eval_scene_flat_regression import evaluate
 from g1_decision_fork import DecisionFork
 from probe_g1_ankle_optimization import geometry
 from probe_g1_terrain_reference import collision_scene, poses_from_clip
+from stair_centroidal_preview import (
+  CentroidalStairPreview,
+  support_wrench,
+  wrench_report,
+)
 from stair_contact_preview import StairContactPreview
 from stair_reference import StairReference, StairTrial
 from stair_reference_audit import landing_audit
+from stair_student_preview import StudentStairPreview
 from stair_swing_recovery import RecoveringStairReference
 
+from supermimic.tasks.stair_centroidal_student import StairCentroidalStudent
 from supermimic.tasks.stair_reference_residual import StairReferenceResidual
 from supermimic.tasks.terrain_reference import TerrainLegReference
 from supermimic.tasks.walk_terrain import TwoStepTerrain
@@ -30,6 +37,7 @@ REFERENCE_PROBES = [(0.0, 0.0, 0.0, 0.0), *product((-0.75, 0.75), repeat=4)]
 
 CASES = {"right": (4651, 4717, 1), "left": (10925, 10996, 0)}
 ARMS = ("raw", "fixed", "one", "two")
+LEARNED_ARMS = ("learned-preview", "centroidal-preview", "student-preview")
 
 
 class OracleStairReference(StairReference):
@@ -230,7 +238,7 @@ def main():
       "oracle",
       "legacy-two",
       "preview",
-      "learned-preview",
+      *LEARNED_ARMS,
       "collect-preview",
     ),
     default=ARMS,
@@ -258,6 +266,7 @@ def main():
   )
   parser.add_argument("--offsets-cm", type=int, nargs="+", default=[-8, 0, 8])
   parser.add_argument("--reference-weights", type=Path)
+  parser.add_argument("--student-weights", type=Path)
   parser.add_argument(
     "--decision-snapshot",
     type=Path,
@@ -275,7 +284,7 @@ def main():
   if args.decision_snapshot and not args.case:
     parser.error("A decision snapshot requires one matching --case")
   policy = None
-  if "learned-preview" in args.arms:
+  if any(arm in LEARNED_ARMS for arm in args.arms):
     if args.reference_weights is None:
       parser.error("learned-preview requires --reference-weights")
     bundle = torch.load(args.reference_weights, weights_only=True, map_location="cpu")
@@ -283,6 +292,14 @@ def main():
       raise ValueError("Reference weights require their original frozen Actor")
     policy = StairReferenceResidual().eval()
     policy.load_state_dict(bundle["state_dict"])
+  if "student-preview" in args.arms:
+    if args.student_weights is None:
+      parser.error("student-preview requires --student-weights")
+    bundle = torch.load(args.student_weights, weights_only=True, map_location="cpu")
+    if bundle["actor_sha256"] != digest(args.checkpoint / "actor.pt"):
+      raise ValueError("Student weights require their original frozen Actor")
+    student = StairCentroidalStudent(bundle["features"]).eval()
+    student.load_state_dict(bundle["weights"])
   args.output.mkdir(parents=True, exist_ok=True)
   model, _ = collision_scene(42, flat=True)
   adapter = TerrainLegReference(model, None)
@@ -342,10 +359,16 @@ def main():
         torch.manual_seed(42)
         if arm == "oracle":
           trial = OracleStairReference(path, course)
-        elif arm in ("preview", "learned-preview") or arm.startswith("probe-"):
-          trial = StairContactPreview(path, True)
-          if arm == "learned-preview":
+        elif arm in ("preview", *LEARNED_ARMS) or arm.startswith("probe-"):
+          planner = {
+            "centroidal-preview": CentroidalStairPreview,
+            "student-preview": StudentStairPreview,
+          }.get(arm, StairContactPreview)
+          trial = planner(path, True)
+          if arm in LEARNED_ARMS:
             trial.policy = policy
+            if arm == "student-preview":
+              trial.student = student
           elif arm.startswith("probe-"):
             trial.intervention = REFERENCE_PROBES[int(arm.split("-")[1])]
         elif arm in ("one", "two", "legacy-two"):
@@ -394,8 +417,18 @@ def main():
             arrays[f"q_{k}"] = poses
             arrays[f"phase_{k}"] = phases
             depth = collision_depths(trial.ik.model, poses, all_feet, stair_geoms)
+            events = planned_events[stage:]
+            pressure = support_wrench(
+              trial.ik,
+              poses,
+              phases,
+              [(e["land"], e["side"]) for e in events],
+              [e["point"] for e in events],
+              trial.dt,
+            )
             result["generated_windows"].append(
               dict(
+                support_wrench=wrench_report(pressure),
                 landings=landing_audit(
                   trial.ik, poses, phases, planned_events[stage:], course
                 ),
@@ -428,7 +461,10 @@ def main():
           if args.decision_snapshot
           else None,
           reference_weights_sha256=digest(args.reference_weights)
-          if arm == "learned-preview"
+          if arm in LEARNED_ARMS
+          else None,
+          student_weights_sha256=digest(args.student_weights)
+          if arm == "student-preview"
           else None,
           recovery_from=args.recovery_from,
           plans=trial.plans,
