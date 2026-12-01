@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 
 import mujoco
@@ -9,6 +10,7 @@ import numpy as np
 import torch
 from eval_g1_rolling_reference import digest
 from eval_scene_flat_regression import evaluate
+from g1_decision_fork import DecisionFork
 from render_g1_foothold_pair import sole_bounds, touchdown_margins
 from score_g1_reference import ReferenceProbe
 
@@ -133,6 +135,11 @@ def main():
     action="store_true",
     help="Pair raw, ranked and outcome-only decisions on the same load-supervised weights",
   )
+  p.add_argument(
+    "--continuous-fork",
+    action="store_true",
+    help="Share the walking decision state across two raw controls and the learned selector",
+  )
   args = p.parse_args()
   bundle = torch.load(args.scorer, weights_only=True, map_location="cpu")
   if (
@@ -147,6 +154,8 @@ def main():
   )
   if args.compare_rules and (args.paired_self_filter or not net.force_labels):
     p.error("--compare-rules requires force labels and a fixed depth filter")
+  if args.continuous_fork and (args.paired_self_filter or args.compare_rules):
+    p.error("Continuous validation compares two raw controls and the learned selector")
   net.load_state_dict(bundle["weights"])
   net.eval()
   manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
@@ -154,6 +163,18 @@ def main():
   manifest["clips"] = [clip]
   args.output.mkdir(parents=True, exist_ok=False)
   rows = []
+  replay = partial(
+    evaluate,
+    args.checkpoint,
+    manifest,
+    device="cuda:0",
+    rough_seed=args.terrain_seed,
+    rough_scale=0.25,
+    matched_scene=True,
+    obstacle_scale=2,
+    trench_width=0.3,
+    leg_ablation="on",
+  )
   for first in args.first:
     clip["local_start"] = first
     arms = (
@@ -161,12 +182,54 @@ def main():
       if args.paired_self_filter
       else ("original", "geometric", "learned")
     )
+    decision_path = args.output / f"decision-{first}.npz"
+    if args.continuous_fork:
+      torch.manual_seed(42)
+      warm = LiveReference(Path(clip["path"]), True)
+      warm.first, warm.only, warm.forced, warm.model, warm.map_seconds = (
+        first,
+        (-1, -1),
+        0,
+        None,
+        0.8,
+      )
+      warm.filter_self_depth = args.self_depth_filter or bundle.get(
+        "self_depth_filter", False
+      )
+      warm.force_labels = net.force_labels
+      capture = DecisionFork(decision_path, capture=True)
+      replay(
+        args.output / f"approach-{first}.npz",
+        save_starts=True,
+        rollout_probe=warm,
+        max_steps=capture.tick + 1,
+        decision_fork=capture,
+      )
+      if not decision_path.is_file():
+        rows.append(
+          dict(
+            arm="approach",
+            first=first,
+            steps=len(warm.frames),
+            reached_decision=False,
+            actor=bundle["actor"],
+          )
+        )
+        (args.output / "results.json").write_text(json.dumps(rows, indent=2))
+        continue
+      clip["local_start"] = first + capture.tick
+      arms = ("original", "original_repeat", "learned")
     if args.compare_rules:
       arms = ("original", "learned", "outcome_only")
     for arm in arms:
       torch.manual_seed(42)
       probe = LiveReference(Path(clip["path"]), True)
-      probe.first, probe.only, probe.forced, probe.map_seconds = first, None, 0, 0.8
+      probe.first, probe.only, probe.forced, probe.map_seconds = (
+        clip["local_start"],
+        None,
+        0,
+        0.8,
+      )
       probe.predict_landing = net.predict_landing
       probe.force_labels = net.force_labels
       probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
@@ -188,21 +251,24 @@ def main():
         net if arm in ("learned", "legacy", "filtered", "outcome_only") else None
       )
       probe.geometric = arm == "geometric"
-      result = evaluate(
-        args.checkpoint,
-        manifest,
-        args.output / f"start-{first}.npz",
-        "cuda:0",
-        save_starts=arm == arms[0],
-        rough_seed=args.terrain_seed,
-        rough_scale=0.25,
-        matched_scene=True,
-        obstacle_scale=2,
-        trench_width=0.3,
-        max_steps=args.steps,
-        leg_ablation="on",
-        rollout_probe=probe,
+      restore = (
+        DecisionFork(decision_path, capture=False) if args.continuous_fork else None
       )
+      result = replay(
+        args.output / f"start-{first}.npz",
+        save_starts=arm == arms[0],
+        max_steps=args.steps,
+        rollout_probe=probe,
+        decision_fork=restore,
+      )
+      if restore is not None:
+        np.testing.assert_allclose(
+          probe.initial_obs, warm.initial_obs, atol=1e-5, rtol=0
+        )
+        if arm.startswith("original"):
+          np.testing.assert_allclose(
+            restore.first_action, capture.first_action, atol=1e-5, rtol=0
+          )
       terrain = StepTrenchTerrain(
         landscape_seed=args.terrain_seed,
         obstacle_scale=2,
@@ -247,6 +313,8 @@ def main():
           )
       row = dict(
         arm=arm,
+        decision_sha=digest(decision_path) if restore is not None else None,
+        decision_phase=clip["local_start"],
         self_depth_filter=probe.filter_self_depth,
         ray_counts=probe.ray_counts,
         touchdown_events=events,
