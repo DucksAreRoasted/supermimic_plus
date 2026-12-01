@@ -1,0 +1,178 @@
+"""Compare original, geometric and learned online references on matched long windows."""
+
+import argparse
+import json
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import torch
+from eval_g1_rolling_reference import digest
+from eval_scene_flat_regression import evaluate
+from render_g1_foothold_pair import sole_bounds, touchdown_margins
+from score_g1_reference import ReferenceProbe
+
+from supermimic.tasks.reference_scorer import CANDIDATES, Scorer
+from supermimic.tasks.walk_terrain import StepTrenchTerrain
+
+
+class LiveReference(ReferenceProbe):
+  """Retain the conservative geometry veto for both nonzero selectors."""
+
+  def record(self, step, active):
+    super().record(step, active)
+    for key, (start, _, _, c) in self.moves.items():
+      side, land = key
+      if start < self.phase < land and self.contact[side] and np.any(c[:3]):
+        self.touch_phase.setdefault(key, self.phase)
+
+  def horizontal_offsets(self, ids):
+    first_new = len(self.decisions)
+    super().horizontal_offsets(ids)
+    for decision in self.decisions[first_new:]:
+      side, land = decision["foot"], decision["land"]
+      start, end, release, _ = self.moves[side, land]
+      index = decision["index"]
+      decision["proposal"] = index
+      eligible = np.ones(len(CANDIDATES), bool)
+      vetoes = []
+      reasons = {}
+      while index:
+        failed = self.veto_reasons(ids, side, land)
+        if not failed:
+          break
+        reasons[index] = failed
+        eligible[index] = False
+        vetoes.append(index)
+        index = self.choose(
+          np.asarray(decision["features"], dtype=np.float32), eligible
+        )
+        self.moves[side, land] = (start, end, release, CANDIDATES[index])
+      decision.update(index=index, vetoes=vetoes, veto_reasons=reasons)
+    return None
+
+  def veto_reasons(self, ids, side, land):
+    start, end, release, c = self.moves[side, land]
+    tested = np.array([land, min(end - 1, land + 3), min(end - 1, land + 6)])
+    actual = self.footprint(self.window(tested, self.moves), side)
+    zero = dict(self.moves)
+    zero[side, land] = (start, end, release, CANDIDATES[0])
+    original = self.footprint(self.window(tested, zero), side)
+    f = self.rot[land, side, :2, 0].copy()
+    f /= np.linalg.norm(f)
+    desired = c[0] * f + c[1] * np.array([-f[1], f[0]])
+    drift = self.map_shift(ids, None)[0, 0] + self.origin[:2]
+    actual[..., :2] += drift
+    original[..., :2] += drift
+    margin, _, _ = self.assess_support(actual)
+    miss = np.linalg.norm((actual - original)[..., :2].mean(1) - desired, axis=1).max()
+    swing = np.arange(start, land)
+    path = self.footprint(self.window(swing, self.moves), side)
+    base = self.footprint(self.window(swing, zero), side)
+    z, ok = self.measure(path[..., :2] + drift)
+    z0, ok0 = self.measure(base[..., :2] + drift)
+    changed = np.linalg.norm(path - base, axis=-1) > 1e-6
+    ground = z - self.origin[2]
+    penetrating = path[..., 2] < ground - 0.005
+    collision = changed & (
+      path[..., 2] - ground < np.minimum(0, base[..., 2] - z0 + self.origin[2]) - 0.005
+    )
+    checks = {
+      "already_in_contact": self.contact[side],
+      "insufficient_support": margin < 1,
+      "missed_target": miss > 0.025,
+      "unobserved_swing": (changed & (~ok | (penetrating & ~ok0))).any(),
+      "reduced_clearance": (ok & ok0 & collision).any(),
+    }
+    return [name for name, failed in checks.items() if failed]
+
+
+def main():
+  p = argparse.ArgumentParser(description=__doc__)
+  p.add_argument("--checkpoint", type=Path, required=True)
+  p.add_argument("--scorer", type=Path, required=True)
+  p.add_argument("--output", type=Path, required=True)
+  p.add_argument("--motion", default="walk3_subject3")
+  p.add_argument("--terrain-seed", type=int, default=1807)
+  p.add_argument("--first", nargs="+", type=int, default=[1400, 3400, 5400])
+  p.add_argument("--steps", type=int, default=450)
+  p.add_argument(
+    "--kinematic-phase",
+    action="store_true",
+    help="Detect nominal contacts from both ankle speed and sole height",
+  )
+  args = p.parse_args()
+  bundle = torch.load(args.scorer, weights_only=True, map_location="cpu")
+  if (
+    bundle["actor"] != digest(args.checkpoint / "actor.pt")
+    or bundle["candidates"] != CANDIDATES.tolist()
+  ):
+    raise ValueError("Scorer must match its frozen Actor and candidate set")
+  net = Scorer(len(bundle["weights"]["mean"]))
+  net.load_state_dict(bundle["weights"])
+  net.eval()
+  manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
+  (clip,) = [c for c in manifest["clips"] if Path(c["path"]).stem == args.motion]
+  manifest["clips"] = [clip]
+  args.output.mkdir(parents=True, exist_ok=False)
+  rows = []
+  for first in args.first:
+    clip["local_start"] = first
+    for arm in ("original", "geometric", "learned"):
+      torch.manual_seed(42)
+      probe = LiveReference(Path(clip["path"]), True)
+      probe.first, probe.only, probe.forced, probe.map_seconds = first, None, 0, 0.8
+      probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
+      probe.kinematic_phase = args.kinematic_phase
+      probe.model = net if arm == "learned" else None
+      probe.geometric = arm == "geometric"
+      result = evaluate(
+        args.checkpoint,
+        manifest,
+        args.output / f"start-{first}.npz",
+        "cuda:0",
+        save_starts=arm == "original",
+        rough_seed=args.terrain_seed,
+        rough_scale=0.25,
+        matched_scene=True,
+        obstacle_scale=2,
+        trench_width=0.3,
+        max_steps=args.steps,
+        leg_ablation="on",
+        rollout_probe=probe,
+      )
+      bands = StepTrenchTerrain(
+        landscape_seed=args.terrain_seed, obstacle_scale=2, trench_width=0.3
+      ).bands()
+      edges = np.array([x + s * w for x, w, _ in bands for s in (-1, 1)])
+      bounds = []
+      for q, *_ in probe.frames:
+        probe.ik.data.qpos[:] = q
+        mujoco.mj_kinematics(probe.ik.model, probe.ik.data)
+        bounds.append(sole_bounds(probe.ik, probe.ik.sole_points()[..., :2]))
+      contacts = np.array([frame[3] for frame in probe.frames])
+      events = touchdown_margins(contacts, np.array(bounds), edges)
+      row = dict(
+        arm=arm,
+        touchdown_events=events,
+        early_contacts=len(probe.touch_phase),
+        first=first,
+        steps=result["per_motion"][0]["steps"],
+        decisions=probe.decisions,
+        result=result["per_motion"][0],
+        actor=bundle["actor"],
+      )
+      rows.append(row)
+      (args.output / "results.json").write_text(json.dumps(rows, indent=2))
+      print(
+        "WINDOW",
+        first,
+        arm,
+        row["steps"],
+        sum(z["index"] != 0 for z in probe.decisions),
+        flush=True,
+      )
+
+
+if __name__ == "__main__":
+  main()

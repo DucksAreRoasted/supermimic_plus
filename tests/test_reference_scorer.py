@@ -1,0 +1,74 @@
+import numpy as np
+import torch
+
+from supermimic.tasks.reference_scorer import (
+  CANDIDATES,
+  Scorer,
+  body_features,
+  geometric_choice,
+  select,
+)
+
+
+def test_score_requires_observed_landing_and_prefers_original_on_ties():
+  x = np.zeros((len(CANDIDATES), 54), dtype=np.float32)
+  model = Scorer(x.shape[1])
+  with torch.no_grad():
+    for parameter in model.parameters():
+      parameter.zero_()
+    model.net[-1].bias.fill_(1.0)
+  assert select(model, x) == 0
+  x[:, -15:] = 1.0
+  assert select(model, x) == 0
+  assert geometric_choice(x) == 0
+
+
+def test_geometry_prefers_flat_measured_footprint_near_edge():
+  x = np.zeros((len(CANDIDATES), 54), dtype=np.float32)
+  x[:, -15:] = 1.0
+  x[:, -30 + 7] = 0.10
+  x[2, -30:-15] = 0
+  assert geometric_choice(x) == 2
+  x[2, -15:] = 0
+  assert geometric_choice(x) == 0
+
+
+def test_body_context_preserves_candidate_map_and_ignores_world_position():
+  rng = np.random.default_rng(7)
+  features = rng.normal(size=(6, 54)).astype(np.float32)
+  q = np.zeros(36)
+  q[3] = 1.0
+  vel = np.zeros(35)
+  enriched = body_features(features, q, vel)
+  np.testing.assert_array_equal(enriched[:, -30:], features[:, -30:])
+  q[:2] = [9, -4]
+  np.testing.assert_array_equal(enriched, body_features(features, q, vel))
+
+
+def test_terrain_reference_keeps_identity_and_offsets_both_legs(monkeypatch):
+  from pathlib import Path
+  from types import SimpleNamespace
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from score_g1_reference import ReferenceProbe
+
+  probe = object.__new__(ReferenceProbe)
+  probe.terrain_trajectory = True
+  probe.raw = np.zeros((12, 13))
+  probe.rot = np.broadcast_to(np.eye(3), (12, 2, 3, 3))
+  probe.response = np.broadcast_to(np.eye(3), (12, 2, 3, 3))
+  probe.ik = SimpleNamespace(
+    qaddr=np.array([[7, 8, 9], [10, 11, 12]]),
+    limits=np.tile([-1.0, 1.0], (2, 3, 1)),
+  )
+  probe.touch_phase = {}
+  probe.landing_height = lambda *args: 0.10
+  ids = np.array([0, 4, 6, 10])
+  key = (0, 4)
+  np.testing.assert_array_equal(
+    probe.window(ids, {key: (0, 7, 10, CANDIDATES[0])}), probe.raw[ids]
+  )
+  poses = probe.window(ids, {key: (0, 7, 10, CANDIDATES[3])})
+  np.testing.assert_array_equal(poses[[0, -1]], probe.raw[ids[[0, -1]]])
+  np.testing.assert_allclose(poses[1:3, :3] + poses[1:3, 10:13], 0.0)
+  np.testing.assert_allclose(poses[1:3, :3] + poses[1:3, 7:10], [[0.08, 0, 0.10]] * 2)
