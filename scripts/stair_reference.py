@@ -15,7 +15,7 @@ class StairTrial(PhaseLockedReference):
   def configure(self, cfg):
     super().configure(cfg)
     extra = contact_config("stair_top_contact", "stair_top")
-    for sensor in (cfg.scene.sensors[-2], extra):
+    for sensor in (*cfg.scene.sensors[-2:], extra):
       sensor.fields = ("found", "force")
     cfg.scene.sensors = (*cfg.scene.sensors, extra)
 
@@ -23,6 +23,7 @@ class StairTrial(PhaseLockedReference):
     super().bind(sim, command, feet)
     self.contacts.append(sim.scene["stair_top_contact"])
     self.loads = []
+    self.floor_load = []
     self.actual_feet = []
     self.actual_root = []
     self.reference_root = []
@@ -31,6 +32,9 @@ class StairTrial(PhaseLockedReference):
 
   def record(self, step, active):
     super().record(step, active)
+    self.floor_load.append(
+      (-self.contacts[1].data.force[0, self.order, 2]).clamp_min(0).cpu().tolist()
+    )
     self.loads.append(
       [
         (-sensor.data.force[0, self.order, 2]).clamp_min(0).cpu().tolist()

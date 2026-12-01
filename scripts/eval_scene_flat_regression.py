@@ -366,6 +366,10 @@ def evaluate(checkpoint, protocol, starts_file, device, *, rough_seed=None, save
       if rollout_probe is not None:
         rollout_probe.record(t, active)
         rollout_probe.adapt(td, representation, motion.time_steps, aux)
+        if getattr(rollout_probe, "recovery_failure", None):
+          reasons[rollout_probe.recovery_failure] = active.clone()
+          active.zero_()
+          break
       if runner.exploratory_policy:
         add_exploration_observations(td, rep, aux, patch, motion.motion,
                                      motion.time_steps, sim.scene.env_origins)

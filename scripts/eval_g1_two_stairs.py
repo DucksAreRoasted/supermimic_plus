@@ -13,6 +13,7 @@ from eval_scene_flat_regression import evaluate
 from probe_g1_ankle_optimization import geometry
 from probe_g1_terrain_reference import collision_scene, poses_from_clip
 from stair_reference import StairReference, StairTrial
+from stair_swing_recovery import RecoveringStairReference
 
 from supermimic.tasks.terrain_reference import TerrainLegReference
 from supermimic.tasks.walk_terrain import TwoStepTerrain
@@ -36,29 +37,96 @@ class OracleStairReference(StairReference):
     return z, np.ones_like(z, dtype=bool)
 
 
+def collision_depths(model, poses, feet, surfaces):
+  data = mujoco.MjData(model)
+  depths = []
+  for pose in poses:
+    data.qpos[:] = pose
+    mujoco.mj_fwdPosition(model, data)
+    depths.append(
+      max(
+        (
+          max(0.0, -float(c.dist))
+          for c in data.contact
+          if (c.geom1 in feet and c.geom2 in surfaces)
+          or (c.geom2 in feet and c.geom1 in surfaces)
+        ),
+        default=0.0,
+      )
+    )
+  return np.asarray(depths)
+
+
 def geometry_audit(trial):
   """Replay issued references against the collision scene, outside the planner."""
   model = trial.ik.model
-  data = mujoco.MjData(model)
-  stairs = {model.geom(name).id for name in ("walking_surface", "stair_top", "terrain")}
-  feet = set(trial.ik.geom.flatten().tolist())
-  penetration = []
-  for pose in trial.issued:
-    data.qpos[:] = pose
-    mujoco.mj_fwdPosition(model, data)
-    depth = max(
-      (
-        max(0.0, -float(c.dist))
-        for c in data.contact
-        if (c.geom1 in feet and c.geom2 in stairs)
-        or (c.geom2 in feet and c.geom1 in stairs)
-      ),
-      default=0.0,
-    )
-    penetration.append(depth)
+  stairs = {model.geom(n).id for n in ("walking_surface", "stair_top", "terrain")}
+  penetration = collision_depths(
+    model, trial.issued, set(trial.ik.geom.flatten()), stairs
+  )
   return dict(
-    peak_penetration_m=max(penetration),
-    frames_over_5mm=int((np.array(penetration) > 0.005).sum()),
+    peak_penetration_m=float(penetration.max()),
+    frames_over_5mm=int((penetration > 0.005).sum()),
+  )
+
+
+def recovery_score(trial, course, expected_foot, result):
+  model = trial.ik.model
+  tread = {model.geom("walking_surface").id, model.geom("stair_top").id}
+  feet = set(trial.ik.geom[expected_foot])
+  depths = collision_depths(model, trial.issued, feet, tread)
+  windows = []
+  for frame, foot, poses in trial.recovery_windows:
+    depth = collision_depths(model, poses, set(trial.ik.geom[foot]), tread)
+    windows.append(
+      dict(
+        frame=frame,
+        side=foot,
+        frames=len(poses),
+        peak_stair_penetration_m=float(depth.max()),
+      )
+    )
+  start = next(
+    (p["step"] for p in trial.plans if p.get("recovery_attempts")), len(depths)
+  )
+  length = int(np.ceil(0.4 / trial.sim.step_dt))
+  fwd = np.array([np.cos(course.heading), np.sin(course.heading)])
+  xy = (np.asarray(trial.actual_feet)[..., :2] - course.entry) @ fwd
+  floor = (
+    (np.asarray(trial.floor_load) >= 25).all(1)
+    & (xy < 0).all(1)
+    & (np.abs(np.asarray(trial.actual_feet)[..., 2]) < 0.04).all(1)
+    & (np.asarray(trial.loads).max(axis=(1, 2)) < 25)
+  )
+  floor[:start] = False
+  roots = np.asarray(trial.actual_root)
+  terminal = 0
+  for i in range(len(floor) - 1, start - 1, -1):
+    if not floor[i]:
+      break
+    terminal += 1
+  ground_ref = any(p.get("recovery_level") == "ground" for p in trial.plans)
+  stable = (
+    ground_ref
+    and terminal >= length
+    and not result["termination"]
+    and np.linalg.norm(roots[-length:] - roots[-length], axis=1).max() < 0.08
+  )
+  first = result["first_tread"]
+  saved = bool(first and first["side"] == expected_foot and first["tick"] >= start)
+  return dict(
+    right_or_left=expected_foot,
+    recovery_start=start,
+    windows=windows,
+    issued_stair_penetration_m=depths.tolist(),
+    last_floor_support_s=terminal * trial.sim.step_dt,
+    stable_before_stairs=bool(stable),
+    first_step_saved=saved,
+    outcome="tread_touchdown"
+    if saved
+    else "stable_ground_stop"
+    if stable
+    else "recovery_failed",
   )
 
 
@@ -146,7 +214,9 @@ def score(trial, stairs, row):
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("output", type=Path)
-  parser.add_argument("--arms", nargs="+", choices=(*ARMS, "oracle"), default=ARMS)
+  parser.add_argument(
+    "--arms", nargs="+", choices=(*ARMS, "oracle", "legacy-two"), default=ARMS
+  )
   parser.add_argument(
     "--checkpoint", type=Path, default=Path("outputs/support-latent-formal-30k")
   )
@@ -156,6 +226,18 @@ def main():
     default=Path("data/modelscope/LAFAN1_Retargeting_Dataset/npz/walk2_subject1.npz"),
   )
   parser.add_argument("--device", default="cuda:0")
+  parser.add_argument(
+    "--case", choices=[f"{name}-{cm:+d}" for name in CASES for cm in (-8, 0, 8)]
+  )
+  parser.add_argument(
+    "--recovery-from",
+    type=int,
+    default=0,
+    help="Replay old decisions up to this control frame",
+  )
+  parser.add_argument(
+    "--starts-from", type=Path, help="Use initial states saved by a previous paired run"
+  )
   args = parser.parse_args()
   args.output.mkdir(parents=True, exist_ok=True)
   model, _ = collision_scene(42, flat=True)
@@ -177,6 +259,8 @@ def main():
     forward /= np.linalg.norm(forward)
     xy = sole[land - start, foot].reshape(-1, 3)[:, :2].mean(0)
     for cm in (-8, 0, 8):
+      if args.case and f"{name}-{cm:+d}" != args.case:
+        continue
       entry = xy + forward * (cm / 100 - 0.18)
       course = TwoStepTerrain(
         entry=tuple(entry), heading=float(np.arctan2(*forward[::-1]))
@@ -203,12 +287,19 @@ def main():
         torch.manual_seed(42)
         if arm == "oracle":
           trial = OracleStairReference(path, course)
-        elif arm in ("one", "two"):
-          trial = StairReference(path, True)
+        elif arm in ("one", "two", "legacy-two"):
+          trial = (StairReference if arm == "legacy-two" else RecoveringStairReference)(
+            path, True
+          )
+          trial.recovery_from = args.recovery_from
           trial.lookahead = 1 if arm == "one" else 2
         else:
           trial = StairTrial(path, arm == "fixed")
-        starts = folder / "starts.npz"
+        starts = (
+          args.starts_from / folder.name if args.starts_from else folder
+        ) / "starts.npz"
+        if args.starts_from and not starts.is_file():
+          raise FileNotFoundError(starts)
         row = evaluate(
           args.checkpoint,
           protocol,
@@ -221,6 +312,8 @@ def main():
           rollout_probe=trial,
         )
         result = score(trial, course, row)
+        if isinstance(trial, RecoveringStairReference):
+          result["recovery"] = recovery_score(trial, course, foot, result)
         # An independent reader can audit physical contact, issued poses and source phase.
         np.savez_compressed(
           folder / (arm + "-tracking.npz"),
@@ -228,9 +321,11 @@ def main():
           root=trial.actual_root,
           reference=trial.issued,
           phase=trial.phases,
+          floor_load=trial.floor_load,
         )
         payload = dict(
           result=result,
+          recovery_from=args.recovery_from,
           plans=trial.plans,
           trace=trial.trace,
           loads=trial.loads,
@@ -248,7 +343,19 @@ def main():
         tmp = output.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, allow_nan=False))
         tmp.replace(output)
-        print(folder.name, arm, result, flush=True)
+        print(
+          folder.name,
+          arm,
+          "steps",
+          result["steps"],
+          "first tread",
+          result["first_tread"],
+          "summit",
+          result["success"],
+          "recovery",
+          result.get("recovery", {}).get("outcome"),
+          flush=True,
+        )
 
 
 if __name__ == "__main__":

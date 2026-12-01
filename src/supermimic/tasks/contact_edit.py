@@ -12,6 +12,11 @@ class ContactEdit:
   duration: int
 
 
+def forward_reach(nominal_stride, rise):
+  """Available stride after reserving extension for a positive step height."""
+  return max(0.30, nominal_stride + 0.06) - 0.5 * max(0.0, rise)
+
+
 def feasible_steps(origin, choices, nominal_stride, forward, side, dt):
   """Screen reach, side separation and mean pelvis transfer speed (mid-support model)."""
   valid = []
@@ -22,7 +27,7 @@ def feasible_steps(origin, choices, nominal_stride, forward, side, dt):
     width = delta[:2] @ lateral * (1 if side == 0 else -1)
     seconds = choice.duration * dt
     # Nominal gait supplies the reference reach; uphill motion uses some leg extension.
-    reach = max(0.30, nominal_stride + 0.06) - 0.5 * max(0.0, delta[2])
+    reach = forward_reach(nominal_stride, delta[2])
     if (
       -0.12 <= length <= reach
       and 0.04 <= width <= 0.46
