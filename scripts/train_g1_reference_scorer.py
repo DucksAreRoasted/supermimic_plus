@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,14 @@ from supermimic.tasks.reference_scorer import (
 
 
 def quality(row):
+  if "scrape" in row:
+    margin = row["support_margin_cm"]
+    return (
+      4 * row["survived"]
+      + 2 * row["support_ok"]
+      - 2 * row["scrape"]
+      + (np.clip(margin, -15, 15) / 30 if margin is not None else -0.5)
+    )
   # Hierarchical units keep completion/transfer ahead of signed sole margin.
   return (
     float(row["steps"] == 52) * 6
@@ -54,12 +63,21 @@ def fit(train):
   util = torch.stack([g[3] for g in train])
   band = torch.tensor([g[4] for g in train])[:, None, None]
   better = (util[:, :, None] - util[:, None, :]) > band
-  model = Scorer(x.shape[-1])
+  force_labels = "scrape" in train[0][-1][0]
+  if force_labels:
+    labels = torch.tensor(
+      [[[r["scrape"], r["support_ok"]] for r in g[-1][:-1]] for g in train],
+      dtype=x.dtype,
+    )
+  model = Scorer(x.shape[-1], force_labels=force_labels)
   model.mean.copy_(x.mean((0, 1)))
   model.std.copy_(x.flatten(0, 1).std(0).clamp_min(0.02))
   opt = torch.optim.AdamW(model.parameters(), lr=0.002, weight_decay=0.01)
   for _ in range(160):
-    logits, scores = model(x).unbind(-1)
+    outputs = model(x)
+    logits, scores = outputs[..., :-1], outputs[..., -1]
+    if not force_labels:
+      logits = logits.squeeze(-1)
     delta = scores[:, :, None] - scores[:, None, :]
     loss = F.binary_cross_entropy_with_logits(logits, labels)
     if better.any():
@@ -81,7 +99,15 @@ def report(model, test):
     other[:, -30:] = test[(i + 1) % len(test)][1][:, -30:]
     shuffled = select(model, x.numpy(), score_features=other.numpy())
     with torch.no_grad():
-      logits, scores = model(x).unbind(-1)
+      outputs = model(x)
+      scores = outputs[:, -1]
+      if model.force_labels:
+        targets = torch.tensor(
+          [[r["scrape"], r["support_ok"]] for r in records[:-1]], dtype=x.dtype
+        )
+        brier = (outputs[:, :2].sigmoid() - targets).square().mean(0)
+      else:
+        brier = (outputs[:, 0].sigmoid() - ok).square().mean()
     pairs = u[:, None] - u[None, :] > noise
     concordant = (scores[:, None] > scores[None, :]) & pairs
     stats.append(
@@ -89,7 +115,7 @@ def report(model, test):
         group=name,
         comparable_pairs=int(pairs.sum()),
         correctly_ordered=int(concordant.sum()),
-        brier=float((logits.sigmoid() - ok).square().mean()),
+        brier=brier.tolist(),
         all_feasible_count=int(ok.sum()),
         chosen=k,
         geometric=geo,
@@ -97,10 +123,19 @@ def report(model, test):
         shuffled_ok=bool(ok[shuffled]),
         geometric_delta=float(u[geo] - u[0]),
         shuffled_delta=float(u[shuffled] - u[0]),
-        chosen_margin=records[k]["margin"],
-        raw_margin=records[0]["margin"],
+        chosen_margin=records[k].get("support_margin_cm", records[k]["margin"]),
+        raw_margin=records[0].get("support_margin_cm", records[0]["margin"]),
         selected_ok=bool(ok[k]),
         raw_ok=bool(ok[0]),
+        repeat_raw_ok=records[-1]["ok"],
+        landing_outcomes=[
+          {
+            key: row[key]
+            for key in ("candidate", "scrape", "support_ok", "survived", "ok")
+          }
+          for row in records
+          if "scrape" in row
+        ],
         geometry_ok=bool(ok[geo]),
         any_ok=bool(ok.any()),
         delta=float(u[k] - u[0]),
@@ -137,9 +172,28 @@ def main():
   test_terrains = {g[0].rsplit("-", 2)[1] for g in test}
   if train_domains & test_domains or train_terrains & test_terrains:
     raise ValueError("Hold out both motion clips and terrain seeds")
+  schemas = {"scrape" in r for g in train + test for r in g[-1]}
+  if len(schemas) != 1:
+    raise ValueError("Incompatible landing label schemas")
+  config = dict(
+    commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    actor=next(iter(hashes)),
+    seed=42,
+    optimizer="AdamW",
+    lr=0.002,
+    weight_decay=0.01,
+    epochs=160,
+    train_states=[g[0] for g in train],
+    test_states=[g[0] for g in test],
+    self_depth_filter=next(iter(filters)),
+    terrain_trajectory=next(iter(profiles)),
+    force_labels=next(iter(schemas)),
+  )
+  (args.root / "training_config.json").write_text(json.dumps(config, indent=2))
   model = fit(train)
   torch.save(
     dict(
+      force_labels=model.force_labels,
       self_depth_filter=filters.pop(),
       terrain_trajectory=profiles.pop(),
       weights=model.state_dict(),

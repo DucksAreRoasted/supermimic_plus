@@ -15,6 +15,7 @@ from probe_g1_terrain_reference import poses_from_clip
 from render_g1_foothold_pair import sole_bounds, touchdown_margins
 from scipy.ndimage import binary_closing
 
+from supermimic.tasks.landing_labels import landing_labels
 from supermimic.tasks.reference_scorer import (
   CANDIDATES,
   body_features,
@@ -42,6 +43,21 @@ def stance_events(mask):
 
 
 class ReferenceProbe(GeometryProbe):
+  def configure(self, cfg):
+    super().configure(cfg)
+    if getattr(self, "force_labels", False):
+      for sensor in cfg.scene.sensors[-2:]:
+        sensor.fields = ("found", "force")
+
+  def record(self, step, active):
+    super().record(step, active)
+    if getattr(self, "force_labels", False):
+      # MuJoCo reports the wrench exerted by primary (foot) on secondary (floor).
+      ground_on_feet = -sum(
+        sensor.data.force[0, self.order] for sensor in self.contacts
+      )
+      self.upward_n.append(ground_on_feet[:, 2].cpu().numpy().copy())
+
   def bind(self, sim, command, feet):
     super().bind(sim, command, feet)
     if getattr(self, "kinematic_phase", False):
@@ -53,6 +69,11 @@ class ReferenceProbe(GeometryProbe):
         ((takeoff - 4, takeoff), (land, end)),
         ((land, end), (release, release + 4)),
       ]
+    self.upward_n = []
+    model = sim.sim.mj_model
+    self.body_weight_n = float(
+      model.body_subtreemass[model.body("robot/pelvis").id] * abs(model.opt.gravity[2])
+    )
     self.decisions = []
     self.moves = {}
     self.height_cache = {}
@@ -272,6 +293,7 @@ def sample(args):
           r["actor"] != actor_sha
           or r.get("terrain_trajectory", False) != args.terrain_trajectory
           or r.get("self_depth_filter", False) != args.self_depth_filter
+          or ("scrape" in r) != args.force_labels
         )
         for r in archived
       ):
@@ -332,6 +354,7 @@ def sample(args):
     for idx in [*range(len(CANDIDATES)), 0]:
       torch.manual_seed(42)
       probe = ReferenceProbe(path, True)
+      probe.force_labels = args.force_labels
       probe.filter_self_depth = args.self_depth_filter
       probe.terrain_trajectory = args.terrain_trajectory
       probe.prior_map = prior
@@ -372,6 +395,14 @@ def sample(args):
           raw=raw,
           target=target,
           contact=contacts,
+          **(
+            {
+              "upward_n": np.asarray(probe.upward_n),
+              "body_weight_n": probe.body_weight_n,
+            }
+            if args.force_labels
+            else {}
+          ),
         )
       bounds = []
       overhang = []
@@ -417,6 +448,18 @@ def sample(args):
           actor=result["actor_sha256"],
         )
       )
+      if args.force_labels:
+        lo, hi = np.asarray(bounds)[:, side].T
+        margins = np.maximum(lo[:, None] - edges, edges - hi[:, None]).min(axis=1) * 100
+        measured = landing_labels(
+          contacts[:, side],
+          np.asarray(probe.upward_n)[:, side],
+          probe.body_weight_n,
+          margins,
+          overhang,
+          len(q) == 52 and not result["per_motion"][0]["termination_terms"],
+        )
+        rows[-1].update(measured, body_weight_n=probe.body_weight_n)
     tmp = folder / "labels.tmp"
     tmp.write_text(json.dumps(rows))
     tmp.replace(label_path)
@@ -432,6 +475,11 @@ def main():
   p.add_argument("--seed", type=int, required=True)
   p.add_argument(
     "--lands", type=int, nargs="+", help="Replay these protocol landing frames"
+  )
+  p.add_argument(
+    "--force-labels",
+    action="store_true",
+    help="Score swing scraping and vertical-load support separately",
   )
   p.add_argument("--self-depth-filter", action="store_true")
   p.add_argument("--terrain-trajectory", action="store_true")

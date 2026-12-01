@@ -12,8 +12,9 @@ from eval_scene_flat_regression import evaluate
 from render_g1_foothold_pair import sole_bounds, touchdown_margins
 from score_g1_reference import ReferenceProbe
 
+from supermimic.tasks.landing_labels import landing_labels
 from supermimic.tasks.reference_scorer import CANDIDATES, Scorer
-from supermimic.tasks.walk_terrain import StepTrenchTerrain
+from supermimic.tasks.walk_terrain import StepTrenchTerrain, TerrainObservation
 
 
 class LiveReference(ReferenceProbe):
@@ -52,7 +53,9 @@ class LiveReference(ReferenceProbe):
       side, land = decision["foot"], decision["land"]
       start, end, release, _ = self.moves[side, land]
       index = decision["index"]
-      decision["proposal"] = index
+      decision.update(
+        start_step=int(self.step), lead=int(land - self.phase), proposal=index
+      )
       eligible = np.ones(len(CANDIDATES), bool)
       vetoes = []
       reasons = {}
@@ -137,7 +140,9 @@ def main():
     or bundle["candidates"] != CANDIDATES.tolist()
   ):
     raise ValueError("Scorer must match its frozen Actor and candidate set")
-  net = Scorer(len(bundle["weights"]["mean"]))
+  net = Scorer(
+    len(bundle["weights"]["mean"]), force_labels=bundle.get("force_labels", False)
+  )
   net.load_state_dict(bundle["weights"])
   net.eval()
   manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
@@ -156,6 +161,7 @@ def main():
       torch.manual_seed(42)
       probe = LiveReference(Path(clip["path"]), True)
       probe.first, probe.only, probe.forced, probe.map_seconds = first, None, 0, 0.8
+      probe.force_labels = net.force_labels
       probe.terrain_trajectory = bundle.get("terrain_trajectory", False)
       probe.kinematic_phase = args.kinematic_phase
       probe.filter_self_depth = (
@@ -187,17 +193,48 @@ def main():
         leg_ablation="on",
         rollout_probe=probe,
       )
-      bands = StepTrenchTerrain(
-        landscape_seed=args.terrain_seed, obstacle_scale=2, trench_width=0.3
-      ).bands()
-      edges = np.array([x + s * w for x, w, _ in bands for s in (-1, 1)])
+      terrain = StepTrenchTerrain(
+        landscape_seed=args.terrain_seed,
+        obstacle_scale=2,
+        trench_width=0.3,
+        height=0.0225,
+        lateral_height=0.01,
+      )
+      edges = np.array([x + s * w for x, w, _ in terrain.bands() for s in (-1, 1)])
+      ground = TerrainObservation(terrain)
+      overhang = []
       bounds = []
       for q, *_ in probe.frames:
         probe.ik.data.qpos[:] = q
         mujoco.mj_kinematics(probe.ik.model, probe.ik.data)
-        bounds.append(sole_bounds(probe.ik, probe.ik.sole_points()[..., :2]))
+        pts = probe.ik.sole_points()
+        bounds.append(sole_bounds(probe.ik, pts[..., :2]))
+        if probe.force_labels:
+          z = ground.height_at(torch.tensor(pts[..., :2], dtype=torch.float32)).numpy()
+          overhang.append((pts[..., 2] - z > 0.035).mean(axis=(1, 2)))
       contacts = np.array([frame[3] for frame in probe.frames])
       events = touchdown_margins(contacts, np.array(bounds), edges)
+      if probe.force_labels:
+        lo, hi = np.moveaxis(np.asarray(bounds), -1, 0)
+        margins = 100 * np.maximum(lo[..., None] - edges, edges - hi[..., None]).min(-1)
+        terminated = bool(result["per_motion"][0]["termination_terms"])
+        for decision in probe.decisions:
+          start, side = decision["start_step"], decision["foot"]
+          stop = min(len(contacts), start + 52)
+          if stop < start + 52 and not terminated:
+            decision["landing"] = None
+            continue
+          sl = slice(start, stop)
+          survived = stop - start == 52 and not (terminated and stop == len(contacts))
+          decision["landing"] = landing_labels(
+            contacts[sl, side],
+            np.asarray(probe.upward_n)[sl, side],
+            probe.body_weight_n,
+            margins[sl, side],
+            np.asarray(overhang)[sl, side],
+            survived,
+            expected_touch=decision["lead"],
+          )
       row = dict(
         arm=arm,
         self_depth_filter=probe.filter_self_depth,

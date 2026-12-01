@@ -31,11 +31,14 @@ def body_features(features, qpos, qvel):
 
 
 class Scorer(nn.Module):
-  def __init__(self, n):
+  def __init__(self, n, *, force_labels=False):
     super().__init__()
+    self.force_labels = force_labels
     self.register_buffer("mean", torch.zeros(n))
     self.register_buffer("std", torch.ones(n))
-    self.net = nn.Sequential(nn.Linear(n, 32), nn.Tanh(), nn.Linear(32, 2))
+    self.net = nn.Sequential(
+      nn.Linear(n, 32), nn.Tanh(), nn.Linear(32, 3 if force_labels else 2)
+    )
 
   def forward(self, x):
     return self.net(((x - self.mean) / self.std).clamp(-5, 5))
@@ -69,12 +72,18 @@ def geometric_choice(features, eligible=None):
 @torch.no_grad()
 def select(model, features, eligible=None, *, score_features=None):
   inputs = features if score_features is None else score_features
-  logits, utility = model(torch.as_tensor(inputs)).unbind(-1)
-  ok = (
-    (logits >= 0)
-    & (utility > utility[0] + 0.25)
-    & torch.as_tensor(observed_candidates(features))
-  )
+  outputs = model(torch.as_tensor(inputs))
+  utility = outputs[:, -1]
+  known = observed_candidates(features)
+  if model.force_labels:
+    if not known[0]:
+      return 0
+    scrape, support = outputs[:, :2].sigmoid().unbind(-1)
+    benefit = support - scrape
+    reliable = benefit > benefit[0] + 0.05
+  else:
+    reliable = outputs[:, 0] >= 0
+  ok = reliable & (utility > utility[0] + 0.25) & torch.as_tensor(known)
   if eligible is not None:
     ok &= torch.as_tensor(eligible)
   return int(utility.masked_fill(~ok, -torch.inf).argmax()) if ok.any() else 0
