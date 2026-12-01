@@ -529,7 +529,7 @@ class PhaseLockedReference(RollingReference):
     self.original = command.motion
     # Small vertical corrections around each nominal leg pose. Precompute the
     # damped task Jacobian response using only the supplied motion and G1 model.
-    self.response = np.empty((len(self.raw), 2, 6))
+    self.response = np.empty((len(self.raw), 2, 6, 3))
     model, data = self.ik.model, self.ik.data
     for i, pose in enumerate(self.raw):
       data.qpos[:] = pose
@@ -538,16 +538,20 @@ class PhaseLockedReference(RollingReference):
       for side, ankle in enumerate(self.ik.ankles):
         mujoco.mj_jacBody(model, data, self.ik.jpos, self.ik.jrot, ankle)
         J = np.vstack((self.ik.jpos, 0.16 * self.ik.jrot))[:, self.ik.daddr[side]]
-        self.response[i, side] = np.linalg.solve(J.T @ J + 0.002 * np.eye(6), J[2])
+        self.response[i, side] = np.linalg.solve(J.T @ J + 0.002 * np.eye(6), J[:3].T)
 
   def observe_map(self, aux):
     self.memory.links = self.robot.data.body_link_pos_w
     self.memory.fresh = self.camera.refresh_mask
     self.camera.observe(self.memory, aux, terrain_only=False)
 
+  def horizontal_offsets(self, ids):
+    return None
+
   def replan(self):
     ids = np.minimum(self.phase + np.arange(self.horizon), len(self.raw) - 1)
-    mode, z, valid = self.query(ids)
+    shift = self.horizontal_offsets(ids)
+    mode, z, valid = self.query(ids, shift)
     floor = np.where(valid, z, -np.inf).max(-1)
     height = np.where(mode > 0, np.clip(floor, -0.05, 0.07), 0.0)
     # A uniformly elevated support surface translates the body and both feet
@@ -566,7 +570,9 @@ class PhaseLockedReference(RollingReference):
     poses = self.raw[ids].copy()
     poses[:, 2] += root
     joint = self.ik.qaddr
-    dq = self.response[ids] * dz[..., None]
+    dq = self.response[ids, ..., 2] * dz[..., None]
+    if shift is not None:
+      dq += np.einsum("tfji,tfi->tfj", self.response[ids, ..., :2], shift)
     base = poses[:, joint]
     poses[:, joint] = np.clip(
       base + dq.clip(-0.18, 0.18),
