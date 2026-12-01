@@ -72,3 +72,21 @@ def test_terrain_reference_keeps_identity_and_offsets_both_legs(monkeypatch):
   np.testing.assert_array_equal(poses[[0, -1]], probe.raw[ids[[0, -1]]])
   np.testing.assert_allclose(poses[1:3, :3] + poses[1:3, 10:13], 0.0)
   np.testing.assert_allclose(poses[1:3, :3] + poses[1:3, 7:10], [[0.08, 0, 0.10]] * 2)
+
+
+def test_outcome_only_ablation_keeps_visibility_and_geometric_eligibility():
+  class Fixed(torch.nn.Module):
+    force_labels = True
+
+    def forward(self, x):
+      return x[:, :3]
+
+  x = np.zeros((6, 54), np.float32)
+  x[:, -15:] = 1
+  x[2, :3] = [-3, 3, -1]
+  model = Fixed()
+  assert select(model, x) == 0
+  assert select(model, x, outcome_only=True) == 2
+  assert select(model, x, np.arange(6) != 2, outcome_only=True) == 0
+  x[0, -15:] = 0
+  assert select(model, x, outcome_only=True) == 0

@@ -191,7 +191,9 @@ class ReferenceProbe(GeometryProbe):
     enriched = body_features(
       features, data.qpos[0].cpu().numpy(), data.qvel[0].cpu().numpy()
     )
-    return select(self.model, enriched, eligible)
+    return select(
+      self.model, enriched, eligible, outcome_only=getattr(self, "outcome_only", False)
+    )
 
   def horizontal_offsets(self, ids):
     for side, events in enumerate(self.events):

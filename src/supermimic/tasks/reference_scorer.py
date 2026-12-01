@@ -70,11 +70,13 @@ def geometric_choice(features, eligible=None):
 
 
 @torch.no_grad()
-def select(model, features, eligible=None, *, score_features=None):
+def select(model, features, eligible=None, *, score_features=None, outcome_only=False):
   inputs = features if score_features is None else score_features
   outputs = model(torch.as_tensor(inputs))
   utility = outputs[:, -1]
   known = observed_candidates(features)
+  if outcome_only and not model.force_labels:
+    raise ValueError("Outcome-only selection requires load-supervised weights")
   if model.force_labels:
     if not known[0]:
       return 0
@@ -83,7 +85,11 @@ def select(model, features, eligible=None, *, score_features=None):
     reliable = benefit > benefit[0] + 0.05
   else:
     reliable = outputs[:, 0] >= 0
-  ok = reliable & (utility > utility[0] + 0.25) & torch.as_tensor(known)
+  if outcome_only:
+    utility = benefit
+  else:
+    reliable &= utility > utility[0] + 0.25
+  ok = reliable & torch.as_tensor(known)
   if eligible is not None:
     ok &= torch.as_tensor(eligible)
   return int(utility.masked_fill(~ok, -torch.inf).argmax()) if ok.any() else 0

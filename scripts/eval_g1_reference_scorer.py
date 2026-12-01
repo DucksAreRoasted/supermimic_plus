@@ -133,6 +133,11 @@ def main():
     action="store_true",
     help="Use mesh filtering with a legacy scorer",
   )
+  p.add_argument(
+    "--compare-rules",
+    action="store_true",
+    help="Pair raw, ranked and outcome-only decisions on the same load-supervised weights",
+  )
   args = p.parse_args()
   bundle = torch.load(args.scorer, weights_only=True, map_location="cpu")
   if (
@@ -143,6 +148,8 @@ def main():
   net = Scorer(
     len(bundle["weights"]["mean"]), force_labels=bundle.get("force_labels", False)
   )
+  if args.compare_rules and (args.paired_self_filter or not net.force_labels):
+    p.error("--compare-rules requires force labels and a fixed depth filter")
   net.load_state_dict(bundle["weights"])
   net.eval()
   manifest = json.loads(Path("docs/experiments/lafan40_seed42.json").read_text())
@@ -157,6 +164,8 @@ def main():
       if args.paired_self_filter
       else ("original", "geometric", "learned")
     )
+    if args.compare_rules:
+      arms = ("original", "learned", "outcome_only")
     for arm in arms:
       torch.manual_seed(42)
       probe = LiveReference(Path(clip["path"]), True)
@@ -176,7 +185,10 @@ def main():
         probe.audit_edges = torch.tensor(
           [x + s * w for x, w, _ in terrain.bands() for s in (-1, 1)], device="cuda:0"
         )
-      probe.model = net if arm in ("learned", "legacy", "filtered") else None
+      probe.outcome_only = arm == "outcome_only"
+      probe.model = (
+        net if arm in ("learned", "legacy", "filtered", "outcome_only") else None
+      )
       probe.geometric = arm == "geometric"
       result = evaluate(
         args.checkpoint,
