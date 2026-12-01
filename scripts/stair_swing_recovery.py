@@ -403,7 +403,7 @@ class RecoveringStairReference(StairReference):
         return
       expired = self.step >= active["deadline"]
       if active["level"] == "ground" and expired:
-        self.use_tail(active, log)
+        self.settle_on_measured_feet(active, log)
         return
       # Complete an accepted airborne swing unless tracking diverges enough
       # to warrant another splice. A missed elevated touchdown needs a recovery
@@ -518,6 +518,51 @@ class RecoveringStairReference(StairReference):
         self.actual_root,
       ):
         series.pop()
+
+  def settle_on_measured_feet(self, active, log):
+    """Recenter above the feet that actually landed after the ground recovery."""
+    foot = active["event"][1]
+    measured = self.actual_feet[-1] - self.origin
+    if (
+      not active.get("standing")
+      and (self.contact_ticks >= 3).all()
+      and (abs(measured[:, 2] - active["choice"].point[2]) < 0.035).all()
+    ):
+      q = self.sim.sim.data.qpos[0].cpu().numpy().astype(float).copy()
+      q[:3] -= self.origin
+      ik = self.ik
+      ik.data.qpos[:] = q
+      mujoco.mj_kinematics(ik.model, ik.data)
+      ankles = ik.data.xpos[ik.ankles].copy()
+      rots = ik.data.xmat[ik.ankles].reshape(2, 3, 3).copy()
+      length = round(0.4 / self.dt)
+      u = np.linspace(0, 1, length + 1)[:, None]
+      center = q[:3].copy()
+      center[:2] = measured[:, :2].mean(0)
+      roots = (
+        q[:3]
+        + smooth(u) * (center - q[:3])
+        + length * self.dt * u * (1 - u) ** 2 * self.velocity
+      )
+      poses, _, errors = self.solve_legs(
+        q,
+        roots,
+        np.tile(ankles[foot], (len(u), 1)),
+        np.tile(rots[foot], (len(u), 1, 1)),
+        foot,
+        ankles,
+        rots,
+      )
+      if max(errors) < 0.005:
+        active.update(
+          path=poses,
+          phase=np.full(len(u), self.clock),
+          issued_at=self.step,
+          standing=True,
+        )
+        log["settle_started"] = True
+    self.use_tail(active, log)
+    log["measured_double_support"] = active.get("standing", False)
 
   def use_tail(self, active, log):
     ids = np.minimum(
