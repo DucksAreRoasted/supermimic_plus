@@ -3,6 +3,7 @@
 import argparse
 import json
 import subprocess
+from itertools import product
 from pathlib import Path
 
 import mujoco
@@ -10,16 +11,23 @@ import numpy as np
 import torch
 from eval_g1_rolling_reference import digest
 from eval_scene_flat_regression import evaluate
+from g1_decision_fork import DecisionFork
 from probe_g1_ankle_optimization import geometry
 from probe_g1_terrain_reference import collision_scene, poses_from_clip
+from stair_contact_preview import StairContactPreview
 from stair_reference import StairReference, StairTrial
+from stair_reference_audit import landing_audit
 from stair_swing_recovery import RecoveringStairReference
 
+from supermimic.tasks.stair_reference_residual import StairReferenceResidual
 from supermimic.tasks.terrain_reference import TerrainLegReference
 from supermimic.tasks.walk_terrain import TwoStepTerrain
 
 # Straight walking ending in natural double support. The named frame is the
 # intended first stair touchdown; a preceding natural step is available to sense.
+# Paired, bounded interventions for fitted reference policies. Includes the geometry control.
+REFERENCE_PROBES = [(0.0, 0.0, 0.0, 0.0), *product((-0.75, 0.75), repeat=4)]
+
 CASES = {"right": (4651, 4717, 1), "left": (10925, 10996, 0)}
 ARMS = ("raw", "fixed", "one", "two")
 
@@ -215,7 +223,17 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("output", type=Path)
   parser.add_argument(
-    "--arms", nargs="+", choices=(*ARMS, "oracle", "legacy-two"), default=ARMS
+    "--arms",
+    nargs="+",
+    choices=(
+      *ARMS,
+      "oracle",
+      "legacy-two",
+      "preview",
+      "learned-preview",
+      "collect-preview",
+    ),
+    default=ARMS,
   )
   parser.add_argument(
     "--checkpoint", type=Path, default=Path("outputs/support-latent-formal-30k")
@@ -238,7 +256,33 @@ def main():
   parser.add_argument(
     "--starts-from", type=Path, help="Use initial states saved by a previous paired run"
   )
+  parser.add_argument("--offsets-cm", type=int, nargs="+", default=[-8, 0, 8])
+  parser.add_argument("--reference-weights", type=Path)
+  parser.add_argument(
+    "--decision-snapshot",
+    type=Path,
+    help="Replay one registered case from a saved decision",
+  )
+  parser.add_argument("--decision-tick", type=int, default=40)
+  parser.add_argument(
+    "--probe-ids",
+    type=int,
+    nargs="+",
+    choices=range(len(REFERENCE_PROBES)),
+    default=range(len(REFERENCE_PROBES)),
+  )
   args = parser.parse_args()
+  if args.decision_snapshot and not args.case:
+    parser.error("A decision snapshot requires one matching --case")
+  policy = None
+  if "learned-preview" in args.arms:
+    if args.reference_weights is None:
+      parser.error("learned-preview requires --reference-weights")
+    bundle = torch.load(args.reference_weights, weights_only=True, map_location="cpu")
+    if bundle["actor_sha256"] != digest(args.checkpoint / "actor.pt"):
+      raise ValueError("Reference weights require their original frozen Actor")
+    policy = StairReferenceResidual().eval()
+    policy.load_state_dict(bundle["state_dict"])
   args.output.mkdir(parents=True, exist_ok=True)
   model, _ = collision_scene(42, flat=True)
   adapter = TerrainLegReference(model, None)
@@ -258,7 +302,7 @@ def main():
     forward = poses[land - start + 26, :2] - poses[land - start - 26, :2]
     forward /= np.linalg.norm(forward)
     xy = sole[land - start, foot].reshape(-1, 3)[:, :2].mean(0)
-    for cm in (-8, 0, 8):
+    for cm in args.offsets_cm:
       if args.case and f"{name}-{cm:+d}" != args.case:
         continue
       entry = xy + forward * (cm / 100 - 0.18)
@@ -280,13 +324,30 @@ def main():
           dict(path=str(path), sha256=digest(path), frames=len(ids), local_start=0)
         ],
       )
-      for arm in args.arms:
+      arms = [
+        label
+        for name in args.arms
+        for label in (
+          [f"probe-{i:02d}" for i in args.probe_ids]
+          if name == "collect-preview"
+          else [name]
+        )
+      ]
+      for arm in arms:
         output = folder / (arm + ".json")
         if output.exists():
+          if arm.startswith("probe-"):
+            continue
           raise FileExistsError(output)
         torch.manual_seed(42)
         if arm == "oracle":
           trial = OracleStairReference(path, course)
+        elif arm in ("preview", "learned-preview") or arm.startswith("probe-"):
+          trial = StairContactPreview(path, True)
+          if arm == "learned-preview":
+            trial.policy = policy
+          elif arm.startswith("probe-"):
+            trial.intervention = REFERENCE_PROBES[int(arm.split("-")[1])]
         elif arm in ("one", "two", "legacy-two"):
           trial = (StairReference if arm == "legacy-two" else RecoveringStairReference)(
             path, True
@@ -300,6 +361,10 @@ def main():
         ) / "starts.npz"
         if args.starts_from and not starts.is_file():
           raise FileNotFoundError(starts)
+        fork = None
+        if args.decision_snapshot:
+          fork = DecisionFork(args.decision_snapshot, capture=False)
+          fork.tick = args.decision_tick
         row = evaluate(
           args.checkpoint,
           protocol,
@@ -310,10 +375,39 @@ def main():
           matched_scene=True,
           scene_terrain=course,
           rollout_probe=trial,
+          decision_fork=fork,
         )
         result = score(trial, course, row)
         if isinstance(trial, RecoveringStairReference):
           result["recovery"] = recovery_score(trial, course, foot, result)
+        if isinstance(trial, StairContactPreview):
+          arrays = {}
+          stair_geoms = {
+            trial.ik.model.geom(n).id for n in ("walking_surface", "stair_top")
+          }
+          all_feet = set(trial.ik.geom.flatten())
+          result["generated_windows"] = []
+          planned_events = next(
+            (p["events"] for p in trial.plans if "features" in p), []
+          )
+          for k, stage, poses, phases in trial.generated:
+            arrays[f"q_{k}"] = poses
+            arrays[f"phase_{k}"] = phases
+            depth = collision_depths(trial.ik.model, poses, all_feet, stair_geoms)
+            result["generated_windows"].append(
+              dict(
+                landings=landing_audit(
+                  trial.ik, poses, phases, planned_events[stage:], course
+                ),
+                tick=k,
+                frames=len(poses),
+                max_stair_penetration_m=float(depth.max()),
+                frames_over_2mm=int((depth > 0.002).sum()),
+              )
+            )
+          np.savez_compressed(folder / (arm + "-plans.npz"), **arrays)
+          depth = collision_depths(trial.ik.model, trial.issued, all_feet, stair_geoms)
+          result["issued_stair_penetration_m"] = float(depth.max())
         # An independent reader can audit physical contact, issued poses and source phase.
         np.savez_compressed(
           folder / (arm + "-tracking.npz"),
@@ -325,6 +419,12 @@ def main():
         )
         payload = dict(
           result=result,
+          snapshot_sha256=digest(args.decision_snapshot)
+          if args.decision_snapshot
+          else None,
+          reference_weights_sha256=digest(args.reference_weights)
+          if arm == "learned-preview"
+          else None,
           recovery_from=args.recovery_from,
           plans=trial.plans,
           trace=trial.trace,
