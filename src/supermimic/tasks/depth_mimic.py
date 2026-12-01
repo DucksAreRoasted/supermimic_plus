@@ -109,7 +109,7 @@ class DepthMemory:
     )
     return self.at_world(world[..., :2].reshape(*shape, 2))
 
-  def at_world(self, world_xy, *, max_age=None):
+  def at_world(self, world_xy, *, max_age=None, min_coverage=0.25):
     """Query measured world XY using a maximum number of camera update ticks."""
     shape = world_xy.shape[:-1]
     frac = world_xy.reshape(len(self.z), -1, 2) / self.resolution
@@ -127,7 +127,7 @@ class DepthMemory:
     )
     weights = (1 - (corners - frac[:, :, None, :]).abs()).prod(-1) * known
     coverage = weights.sum(-1)
-    valid = coverage > 0.25
+    valid = coverage > min_coverage
     z = (gather(self.z) * weights).sum(-1) / coverage.clamp_min(1.0e-6)
     return torch.where(valid, z, 0.0).reshape(shape), valid.reshape(shape)
 

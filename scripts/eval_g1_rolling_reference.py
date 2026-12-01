@@ -548,10 +548,12 @@ class PhaseLockedReference(RollingReference):
   def horizontal_offsets(self, ids):
     return None
 
-  def replan(self):
-    ids = np.minimum(self.phase + np.arange(self.horizon), len(self.raw) - 1)
-    shift = self.horizontal_offsets(ids)
-    mode, z, valid = self.query(ids, shift)
+  def map_shift(self, ids, shift):
+    return shift
+
+  def preview(self, ids, shift):
+    """Construct the exact smoothed IK window without installing or advancing it."""
+    mode, z, valid = self.query(ids, self.map_shift(ids, shift))
     floor = np.where(valid, z, -np.inf).max(-1)
     height = np.where(mode > 0, np.clip(floor, -0.05, 0.07), 0.0)
     # A uniformly elevated support surface translates the body and both feet
@@ -585,6 +587,12 @@ class PhaseLockedReference(RollingReference):
       poses[:overlap] = (
         self.last[overlap : 2 * overlap] * (1 - alpha) + poses[:overlap] * alpha
       )
+    return poses, mode
+
+  def replan(self):
+    ids = np.minimum(self.phase + np.arange(self.horizon), len(self.raw) - 1)
+    poses, mode = self.preview(ids, self.horizontal_offsets(ids))
+    joint = self.ik.qaddr
     self.last = poses.copy()
     self.set_window(poses)
     # Preserve the recorded velocities under an identity correction, including

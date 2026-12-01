@@ -13,11 +13,28 @@ from supermimic.tasks.terrain_reference import TerrainLegReference
 from supermimic.tasks.walk_terrain import StepTrenchTerrain
 
 
-def score(folder, model, edges):
+def sole_bounds(ik, xy):
+  radii = ik.model.geom_size[ik.geom, 0]
+  return np.stack(
+    ((xy[..., 0].min(-1) - radii).min(-1), (xy[..., 0].max(-1) + radii).max(-1)), axis=1
+  )
+
+
+def touchdown_margins(contact, bounds, edges):
+  events = []
+  for t in range(3, len(contact) - 1):
+    for side in range(2):
+      if not contact[t - 3 : t, side].any() and contact[t : t + 2, side].all():
+        lo, hi = bounds[t, side]
+        margin = np.maximum(lo - edges, edges - hi).min()
+        events.append(dict(t=t, side=side, margin_cm=float(margin * 100)))
+  return events
+
+
+def score(folder, model, edges, arms="ABCD"):
   ik = TerrainLegReference(model, None)
-  radii = model.geom_size[ik.geom, 0]
   runs, report = {}, {}
-  for arm in "ABCD":
+  for arm in arms:
     run = dict(np.load(folder / f"{arm}.npz"))
     info = json.loads((folder / f"{arm}.json").read_text())
     for key in ("raw", "target", "q"):
@@ -27,26 +44,12 @@ def score(folder, model, edges):
         mj.mj_kinematics(model, ik.data)
         xy = ik.sole_points()[..., :2]
         center.append(xy.mean(axis=(1, 2)))
-        bounds.append(
-          np.stack(
-            (
-              (xy[..., 0].min(-1) - radii).min(-1),
-              (xy[..., 0].max(-1) + radii).max(-1),
-            ),
-            axis=1,
-          )
-        )
+        bounds.append(sole_bounds(ik, xy))
       run[key + "xy"] = np.asarray(center)
       if key == "q":
         run["bounds"] = np.asarray(bounds)
     contact = run["contact"]
-    events = []
-    for t in range(3, len(contact) - 1):
-      for side in range(2):
-        if not contact[t - 3 : t, side].any() and contact[t : t + 2, side].all():
-          lo, hi = run["bounds"][t, side]
-          margin = np.maximum(lo - edges, edges - hi).min()
-          events.append(dict(t=t, side=side, margin_cm=float(margin * 100)))
+    events = touchdown_margins(contact, run["bounds"], edges)
     run["events"] = events
     runs[arm] = run
     margins = [e["margin_cm"] for e in events]
@@ -60,6 +63,8 @@ def score(folder, model, edges):
       events=events,
     )
   for off, on in [("A", "C"), ("B", "D")]:
+    if off not in runs or on not in runs:
+      continue
     baseline, changed = runs[off], runs[on]
     projected = []
     for c in report[on]["choices"]:
