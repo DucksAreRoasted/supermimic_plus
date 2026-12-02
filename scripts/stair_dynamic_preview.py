@@ -17,23 +17,13 @@ def splice(model, poses, previous, ticks):
   count = min(ticks, len(previous), len(poses))
   if count < 3:
     raise ValueError("A trajectory splice needs at least three forecast samples")
-  # Continue the boundary error and its first difference, then drive both
-  # to zero. Later samples from the superseded forecast may themselves jump.
-  error = np.empty((2, model.nv))
-  for i in (0, 1):
-    mujoco.mj_differentiatePos(model, error[i], 1.0, poses[i], previous[i])
-  duration = count - 2
-  joints = np.flatnonzero(
-    (model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE) & model.jnt_limited.astype(bool)
-  )
-  addr = model.jnt_qposadr[joints]
-  for i in range(2, count):
-    u = (i - 1) / duration
-    fade = 1 - u**3 * (10 - 15 * u + 6 * u * u)
-    slope = u - 6 * u**3 + 8 * u**4 - 3 * u**5
-    offset = fade * error[1] + duration * slope * (error[1] - error[0])
-    mujoco.mj_integratePos(model, joined[i], offset, 1.0)
-    joined[i, addr] = np.clip(joined[i, addr], *model.jnt_range[joints].T)
+  u = np.linspace(0.0, 1.0, count - 1)
+  weight = np.r_[0.0, u**3 * (10 - 15 * u + 6 * u**2)]
+  tangent = np.empty(model.nv)
+  for i, alpha in enumerate(weight):
+    mujoco.mj_differentiatePos(model, tangent, 1, previous[i], poses[i])
+    joined[i] = previous[i]
+    mujoco.mj_integratePos(model, joined[i], tangent, alpha)
   joined[:2] = previous[:2]
   return joined
 
