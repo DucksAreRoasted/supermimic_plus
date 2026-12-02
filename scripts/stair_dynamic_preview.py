@@ -296,18 +296,18 @@ def balance_posture(planner, poses, support):
     sparse.eye(3),
   )
   regularizer = (0.10 * sparse.eye(3 * n) + 0.8 * D.T @ D + 1.5 * D2.T @ D2).tocsr()
+
+  def objective(x, constraints, transpose, residual):
+    violation = np.maximum(constraints @ x + residual, 0)
+    smooth = regularizer @ x
+    return 0.5 * (violation @ violation + x @ smooth), transpose @ violation + smooth
+
+  bounds = [(0, 0)] * 6 + [(-1.5, 1.5)] * (3 * (n - 4)) + [(0, 0)] * 6
   for _ in range(3):
-    AT = A.T.tocsr()
-
-    def objective(x):
-      violation = np.maximum(A @ x + c, 0)
-      smooth = regularizer @ x
-      return 0.5 * (violation @ violation + x @ smooth), AT @ violation + smooth
-
-    bounds = [(0, 0)] * 6 + [(-1.5, 1.5)] * (3 * (n - 4)) + [(0, 0)] * 6
     result = minimize(
       objective,
       np.zeros(n * 3),
+      args=(A, A.T.tocsr(), c),
       jac=True,
       bounds=bounds,
       method="L-BFGS-B",
