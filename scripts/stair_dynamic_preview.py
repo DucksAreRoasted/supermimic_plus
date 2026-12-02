@@ -5,7 +5,7 @@ from time import perf_counter
 import mujoco
 import numpy as np
 from scipy import sparse
-from scipy.optimize import linprog
+from scipy.optimize import linprog, minimize
 from scipy.spatial.transform import Rotation, Slerp
 from stair_centroidal_preview import generalized_velocities
 from stair_student_preview import StudentStairPreview
@@ -17,18 +17,88 @@ def splice(model, poses, previous, ticks):
   count = min(ticks, len(previous), len(poses))
   if count < 3:
     raise ValueError("A trajectory splice needs at least three forecast samples")
-  u = np.linspace(0.0, 1.0, count - 1)
-  weight = np.r_[0.0, u**3 * (10 - 15 * u + 6 * u**2)]
-  tangent = np.empty(model.nv)
-  for i, alpha in enumerate(weight):
-    mujoco.mj_differentiatePos(model, tangent, 1, previous[i], poses[i])
-    joined[i] = previous[i]
-    mujoco.mj_integratePos(model, joined[i], tangent, alpha)
+  # Continue the boundary error and its first difference, then drive both
+  # to zero. Later samples from the superseded forecast may themselves jump.
+  error = np.empty((2, model.nv))
+  for i in (0, 1):
+    mujoco.mj_differentiatePos(model, error[i], 1.0, poses[i], previous[i])
+  duration = count - 2
+  joints = np.flatnonzero(
+    (model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE) & model.jnt_limited.astype(bool)
+  )
+  addr = model.jnt_qposadr[joints]
+  for i in range(2, count):
+    u = (i - 1) / duration
+    fade = 1 - u**3 * (10 - 15 * u + 6 * u * u)
+    slope = u - 6 * u**3 + 8 * u**4 - 3 * u**5
+    offset = fade * error[1] + duration * slope * (error[1] - error[0])
+    mujoco.mj_integratePos(model, joined[i], offset, 1.0)
+    joined[i, addr] = np.clip(joined[i, addr], *model.jnt_range[joints].T)
   joined[:2] = previous[:2]
   return joined
 
 
-def effort_rows(ik, poses, phases, events, goals, dt):
+def stance_limits(ik, stance, pts, rhs, weight, dofs, J):
+  """Return normalized torque and contact residuals, affine in the columns of rhs."""
+  m, d = ik.model, ik.data
+  ground = pts[stance, :, 2].min()
+  ankle = ik.ankles[stance]
+  mujoco.mj_jacBody(m, d, J[:3], J[3:], ankle)
+  wrench = np.linalg.solve(J[:, :6].T, rhs[:6])
+  torque = (rhs - J.T @ wrench)[dofs]
+  lo, hi = m.actuator_forcerange.T
+  # Each row is c + a*b_left + b*b_right <= 0, in normalized units.
+  effort = np.vstack((torque / hi[:, None], torque / lo[:, None]))
+  effort[:, 0] -= 1
+  F, T = wrench[:3], wrench[3:]
+  Fz = F[2]
+  friction = m.geom_friction[ik.geom[stance], 0].min()
+  contact = [-Fz / weight]
+  contact[0][0] += 0.02
+  for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+    contact.append((sx * F[0] + sy * F[1] - friction * Fz) / weight)
+  # Bound the pressure point on the lowermost sole patch, expressed about
+  # the ankle. Work in moments to avoid dividing by a small normal force.
+  toe = d.xmat[ankle].reshape(3, 3)[:2, 0].copy()
+  toe /= np.linalg.norm(toe)
+  patch = pts[stance, pts[stance, :, 2] <= ground + 0.003, :2] - d.xpos[ankle, :2]
+  moment = (ground - d.xpos[ankle, 2]) * F[:2] + np.stack((-T[1], T[0]))
+  for axis in (toe, np.array([-toe[1], toe[0]])):
+    proj = patch @ axis
+    # Degenerate toe/heel contacts retain the measured capsule center.
+    contact.extend(
+      (
+        (axis @ moment - proj.max() * Fz) / (weight * 0.05),
+        (proj.min() * Fz - axis @ moment) / (weight * 0.05),
+      )
+    )
+  return np.vstack((effort, contact))
+
+
+def support_schedule(planner, poses, phase, events, goals):
+  """Identify single support using swing clearance over the observed footprint."""
+  ik = planner.ik
+  soles = []
+  for pose in poses:
+    ik.data.qpos[:] = pose
+    mujoco.mj_kinematics(ik.model, ik.data)
+    soles.append(ik.sole_points().reshape(2, -1, 3))
+  soles = np.asarray(soles)
+  stage = np.searchsorted([e[0] for e in events], phase).clip(max=len(events) - 1)
+  swing = np.asarray([e[1] for e in events])[stage]
+  index = np.arange(len(poses))
+  pts = soles[index, swing]
+  ground, known = planner.sample(pts[:, :, :2])
+  # Unknown samples use the higher planned surface. A visible floor under a
+  # toe still approaching a riser can already rule out support there.
+  fallback = np.maximum(
+    soles[index, 1 - swing, :, 2].min(1), np.asarray(goals)[stage, 2]
+  )
+  bottom_gap = np.min(pts[:, :, 2] - np.where(known, ground, fallback[:, None]), axis=1)
+  return np.where((phase < events[-1][0]) & (bottom_gap > 0.008), 1 - swing, -1)
+
+
+def effort_rows(ik, poses, support, dt):
   """Affine normalized inequalities for squared path speed on adjacent segments.
 
   Within each path interval the squared speed varies linearly. At a knot the
@@ -46,20 +116,13 @@ def effort_rows(ik, poses, phases, events, goals, dt):
   rows, cols, values, upper = [], [], [], []
   single = 0
   for i in range(1, len(poses) - 1):
-    stage = np.searchsorted([e[0] for e in events], phases[i])
-    if stage == len(events):
-      break
-    swing = events[stage][1]
-    stance = 1 - swing
+    stance = support[i]
+    if stance < 0:
+      continue
     d.qpos[:] = poses[i]
     d.qvel[:] = 0
     mujoco.mj_forward(m, d)
     pts = ik.sole_points().reshape(2, -1, 3)
-    ground = pts[stance, :, 2].min()
-    # Only impose the single-stance equations when the planned swing foot
-    # is clearly airborne. The nominal touchdown levels come from the map.
-    if pts[swing, :, 2].min() <= max(ground, goals[stage][2]) + 0.012:
-      continue
     single += 1
     rest = (d.qfrc_bias - d.qfrc_passive).copy()
     vel = (dq[i] + dq[i - 1]) / 2
@@ -71,37 +134,7 @@ def effort_rows(ik, poses, phases, events, goals, dt):
     rhs = np.column_stack(
       (rest, (nominal - rest) / 2 - slope, (nominal - rest) / 2 + slope)
     )
-    ankle = ik.ankles[stance]
-    mujoco.mj_jacBody(m, d, J[:3], J[3:], ankle)
-    wrench = np.linalg.solve(J[:, :6].T, rhs[:6])
-    torque = (rhs - J.T @ wrench)[dofs]
-    lo, hi = m.actuator_forcerange.T
-    # Each row is c + a*b_left + b*b_right <= 0, in normalized units.
-    effort = np.vstack((torque / hi[:, None], torque / lo[:, None]))
-    effort[:, 0] -= 1
-    F, T = wrench[:3], wrench[3:]
-    Fz = F[2]
-    friction = m.geom_friction[ik.geom[stance], 0].min()
-    contact = [-Fz / weight]
-    contact[0][0] += 0.02
-    for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
-      contact.append((sx * F[0] + sy * F[1] - friction * Fz) / weight)
-    # Bound the pressure point on the lowermost sole patch, expressed about
-    # the ankle. Work in moments to avoid dividing by a small normal force.
-    toe = d.xmat[ankle].reshape(3, 3)[:2, 0].copy()
-    toe /= np.linalg.norm(toe)
-    patch = pts[stance, pts[stance, :, 2] <= ground + 0.003, :2] - d.xpos[ankle, :2]
-    moment = (ground - d.xpos[ankle, 2]) * F[:2] + np.stack((-T[1], T[0]))
-    for axis in (toe, np.array([-toe[1], toe[0]])):
-      proj = patch @ axis
-      # Degenerate toe/heel contacts retain the measured capsule center.
-      contact.extend(
-        (
-          (axis @ moment - proj.max() * Fz) / (weight * 0.05),
-          (proj.min() * Fz - axis @ moment) / (weight * 0.05),
-        )
-      )
-    block = np.vstack((effort, contact))
+    block = stance_limits(ik, stance, pts, rhs, weight, dofs, J)
     idx = np.arange(len(upper), len(upper) + len(block))
     rows.extend(np.repeat(idx, 2))
     cols.extend(np.tile([i - 1, i], len(block)))
@@ -114,8 +147,8 @@ def effort_rows(ik, poses, phases, events, goals, dt):
   )
 
 
-def retime(ik, poses, phase, events, goals, dt):
-  A, upper, nframes = effort_rows(ik, poses, phase, events, goals, dt)
+def retime(ik, poses, phase, events, support, dt):
+  A, upper, nframes = effort_rows(ik, poses, support, dt)
   # Drop inequalities satisfied for the entire speed box before allocating
   # slack variables. This also avoids optimizing thousands of inactive torques.
   worst = A.maximum(0).sum(axis=1) + 0.36 * A.minimum(0).sum(axis=1)
@@ -173,6 +206,142 @@ def retime(ik, poses, phase, events, goals, dt):
   )(at).as_quat(scalar_first=True)
   out[:2] = poses[:2]
   return out, np.interp(at, np.arange(n + 1), phase), diagnostics
+
+
+def posture_rows(ik, poses, support, dt):
+  """Linearize required effort along foot-preserving pelvis displacements in cm."""
+  m, d = ik.model, ik.data
+  width = 3
+  dofs = m.jnt_dofadr[m.actuator_trnid[:, 0]]
+  weight = -m.body_subtreemass[m.body("robot/pelvis").id] * m.opt.gravity[2]
+  vel = generalized_velocities(m, poses, dt)
+  mass = np.empty((m.nv, m.nv))
+  jac = np.empty((6, m.nv))
+  maps, targets, orientations = [], [], []
+  blocks, constants, indices = [], [], []
+  for i, pose in enumerate(poses):
+    d.qpos[:] = pose
+    d.qvel[:] = (vel[max(0, i - 1)] + vel[min(i, len(vel) - 1)]) / 2
+    mujoco.mj_forward(m, d)
+    xyz = d.xpos[ik.ankles].copy()
+    targets.append(xyz)
+    orientations.append(d.xmat[ik.ankles].reshape(2, 3, 3).copy())
+    B = np.zeros((m.nv, width))
+    B[:3] = np.eye(3)
+    for side, ankle in enumerate(ik.ankles):
+      mujoco.mj_jacBody(m, d, jac[:3], jac[3:], ankle)
+      leg = jac[:, ik.daddr[side]]
+      # Damping prevents nearly straight knees from amplifying tiny edits.
+      B[ik.daddr[side]] = -np.linalg.solve(
+        leg.T @ leg + 1e-4 * np.eye(6), leg.T @ jac[:, :3]
+      )
+    maps.append(B)
+    if not 0 < i < len(poses) - 1:
+      continue
+    stance = support[i]
+    if stance < 0:
+      continue
+    pts = ik.sole_points().reshape(2, -1, 3)
+    mujoco.mj_fullM(m, d, mass)
+    rhs = mass @ ((vel[i] - vel[i - 1]) / dt) + d.qfrc_bias - d.qfrc_passive
+    block = stance_limits(
+      ik, stance, pts, np.column_stack((rhs, mass * (0.01 / dt**2))), weight, dofs, jac
+    )
+    constants.append(block[:, 0])
+    blocks.append(block[:, 1:])
+    indices.append(i)
+  pieces = []
+  for i, block in zip(indices, blocks, strict=True):
+    pieces.append(
+      np.hstack((block @ maps[i - 1], -2 * block @ maps[i], block @ maps[i + 1]))
+    )
+  if not pieces:
+    return (
+      sparse.csr_matrix((0, len(poses) * width)),
+      np.empty(0),
+      targets,
+      orientations,
+    )
+  nrows = len(pieces[0])
+  row = np.repeat(np.arange(len(pieces) * nrows), 3 * width)
+  col = (
+    np.tile(np.arange(3 * width), (len(pieces), nrows, 1))
+    + (np.asarray(indices)[:, None, None] - 1) * width
+  )
+  matrix = sparse.csr_matrix(
+    (np.asarray(pieces).ravel(), (row, col.ravel())),
+    shape=(len(pieces) * nrows, len(poses) * width),
+  )
+  return matrix, np.concatenate(constants), targets, orientations
+
+
+def balance_posture(planner, poses, support):
+  """Reduce remaining effort by moving the pelvis while preserving both foot paths."""
+  A, c, feet, rotations = posture_rows(planner.ik, poses, support, planner.dt)
+  initial = float(np.maximum(c, 0) @ np.maximum(c, 0))
+  stats = dict(posture_initial=initial, posture_final=initial, posture_accepted=False)
+  if initial < 1e-6:
+    return poses, stats
+  # A bounded pose step and first/second difference costs prevent a local
+  # effort spike from introducing new pose extrema elsewhere in the window.
+  n = len(poses)
+  D = sparse.kron(
+    sparse.diags((-np.ones(n - 1), np.ones(n - 1)), (0, 1), shape=(n - 1, n)),
+    sparse.eye(3),
+  )
+  D2 = sparse.kron(
+    sparse.diags(
+      (np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)), (0, 1, 2), shape=(n - 2, n)
+    ),
+    sparse.eye(3),
+  )
+  regularizer = (0.10 * sparse.eye(3 * n) + 0.8 * D.T @ D + 1.5 * D2.T @ D2).tocsr()
+  for _ in range(3):
+    AT = A.T.tocsr()
+
+    def objective(x):
+      violation = np.maximum(A @ x + c, 0)
+      smooth = regularizer @ x
+      return 0.5 * (violation @ violation + x @ smooth), AT @ violation + smooth
+
+    bounds = [(0, 0)] * 6 + [(-1.5, 1.5)] * (3 * (n - 4)) + [(0, 0)] * 6
+    result = minimize(
+      objective,
+      np.zeros(n * 3),
+      jac=True,
+      bounds=bounds,
+      method="L-BFGS-B",
+      options={"maxiter": 100, "ftol": 1e-6, "maxcor": 8},
+    )
+    for scale in (1.0, 0.5, 0.25):
+      edited = poses.copy()
+      edited[:, :3] += scale * 0.01 * result.x.reshape(n, 3)
+      for i in range(2, n - 2):
+        for side in (0, 1):
+          planner.solve_leg(edited[i], side, feet[i][side], rotations[i][side])
+      next_A, after, next_feet, next_rot = posture_rows(
+        planner.ik, edited, support, planner.dt
+      )
+      max_foot = np.max(np.linalg.norm(np.asarray(next_feet) - feet, axis=-1))
+      rot_err = (
+        Rotation.from_matrix(
+          (np.asarray(next_rot) @ np.asarray(rotations).swapaxes(-1, -2)).reshape(
+            -1, 3, 3
+          )
+        )
+        .magnitude()
+        .max()
+      )
+      cost = float(np.maximum(after, 0) @ np.maximum(after, 0))
+      if cost < stats["posture_final"] * 0.995 and max_foot < 0.001 and rot_err < 0.006:
+        stats.update(
+          posture_final=cost, posture_accepted=True, max_ankle_error_m=float(max_foot)
+        )
+        poses, A, c = edited, next_A, after
+        break
+    else:
+      break
+  return poses, stats
 
 
 class DynamicStairPreview(StudentStairPreview):
@@ -255,7 +424,11 @@ class DynamicStairPreview(StudentStairPreview):
     previous = None if self.last is None else self.last[self.period : self.period + 2]
     if previous is not None:
       poses = self.join_contact(poses, phase, events)
-    out, phase, stats = retime(self.ik, poses, phase, events, goals, self.dt)
+    support = support_schedule(self, poses, phase, events, goals)
+    out, phase, stats = retime(self.ik, poses, phase, events, support, self.dt)
+    support = support_schedule(self, out, phase, events, goals)
+    out, posture = balance_posture(self, out, support)
+    stats.update(posture)
     if previous is not None:
       vel = generalized_velocities(self.ik.model, previous, self.dt)[0]
       next_vel = generalized_velocities(self.ik.model, out[:2], self.dt)[0]

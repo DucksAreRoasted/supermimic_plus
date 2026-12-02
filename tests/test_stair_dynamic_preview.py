@@ -43,3 +43,31 @@ def test_timing_relaxes_only_conflicting_limits_and_preserves_phase(monkeypatch)
   np.testing.assert_allclose(phase, out[:, 0])
   assert np.all(np.diff(phase) > 0)
   assert 11 in phase
+
+
+def test_observed_floor_under_swing_foot_selects_single_support(monkeypatch):
+  from types import SimpleNamespace
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stair_dynamic_preview import support_schedule
+
+  m = mujoco.MjModel.from_xml_string(
+    '<mujoco><worldbody><body><freejoint/><geom size=".1"/></body></worldbody></mujoco>'
+  )
+  pts = np.array([[[0, 0, 0]], [[0.2, 0, 0.04]]])
+  ik = SimpleNamespace(model=m, data=mujoco.MjData(m), sole_points=lambda: pts)
+  planner = SimpleNamespace(
+    ik=ik,
+    sample=lambda xy: (np.zeros(xy.shape[:-1]), np.ones(xy.shape[:-1], dtype=bool)),
+  )
+  poses = np.tile(m.qpos0, (3, 1))
+  support = support_schedule(planner, poses, np.arange(3), [(2, 1)], [[0.4, 0, 0.08]])
+  np.testing.assert_array_equal(support, [0, 0, -1])
+  planner.sample = lambda xy: (
+    np.zeros(xy.shape[:-1]),
+    np.zeros(xy.shape[:-1], dtype=bool),
+  )
+  np.testing.assert_array_equal(
+    support_schedule(planner, poses, np.arange(3), [(2, 1)], [[0.4, 0, 0.08]]),
+    [-1, -1, -1],
+  )
