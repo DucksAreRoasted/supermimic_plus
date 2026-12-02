@@ -175,6 +175,54 @@ def labels(p, kind):
   return rows
 
 
+def demonstrated_descent(p, stats):
+  """Recover late but successful landings using their physical, rather than nominal, times."""
+  if not stats["success"] or stats["terrain"] != "down" or p.arm != "raw":
+    return []
+  rows = []
+  poses = np.array(p.measured_poses)
+  ankles = geometry(p.ik, poses)[0]
+  for tick, now, events, axes, patch, state in p.examples:
+    land, side, off, _ = events[0]
+    if land < now + 3 or land - now > 40:
+      continue
+    physical = next(
+      (
+        (a, b)
+        for a, i, _ in stats["first"]
+        for b, j, _ in stats["lower_or_far"]
+        if tick < a < b
+        and i == side
+        and j == events[1][1]
+        and abs(a - land) <= 32
+        and abs(b - events[1][0]) <= 40
+      ),
+      None,
+    )
+    if physical is None:
+      continue
+    edit = np.zeros((2, 10))
+    prev, nominal_prev = tick, now
+    for k, (frame, (land, side, off, _)) in enumerate(
+      zip(physical, events, strict=True)
+    ):
+      edit[k, :2] = (ankles[frame, side, :2] - p.xyz[land, side, :2]) @ axes
+      edit[k, 2] = np.log((frame - prev) / (land - nominal_prev))
+      mid = (prev + frame) // 2
+      edit[k, 3] = ankles[mid, side, 2] - p.xyz[int((nominal_prev + land) / 2), side, 2]
+      edit[k, 4:7] = local_vectors(poses[frame, :3] - p.raw[land, :3], axes)
+      velocity = (
+        (poses[frame, :3] - poses[frame - 3, :3])
+        - (p.raw[land, :3] - p.raw[land - 3, :3])
+      ) / (3 * p.dt)
+      edit[k, 7:] = local_vectors(velocity, axes)
+      prev, nominal_prev = frame, land
+    rows.extend(
+      [(patch, state, (edit / SCALE).clip(-1, 1)), (patch, state, np.zeros_like(edit))]
+    )
+  return rows
+
+
 def episode(args, kind, side, offset, arm, network=None, replay=None):
   case = side + "-+0"
   directory = CASES / case
@@ -239,7 +287,7 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
   if p.rejections:
     (folder / "candidate-audit.json").write_text(json.dumps(p.rejections))
   if args.mode == "collect":
-    rows = labels(p, kind)
+    rows = labels(p, kind) + demonstrated_descent(p, stats)
     if rows:
       a, b, c = map(np.stack, zip(*rows, strict=False))
       np.savez_compressed(folder / "samples.npz", patch=a, state=b, edit=c)
