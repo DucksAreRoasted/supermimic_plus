@@ -57,8 +57,10 @@ class ContactNetwork(nn.Module):
 class ContactTrial(DynamicStairPreview):
   """Use live depth for features. Training labels and terrain truth stay outside."""
 
-  def __init__(self, clip, arm, network=None, replay=None):
+  def __init__(self, clip, arm, network=None, replay=None, prefix=0):
     super().__init__(clip, True)
+    self.prefix = prefix
+    self.rejections = {}
     self.arm = arm
     self.network = network
     self.replay = replay
@@ -98,6 +100,14 @@ class ContactTrial(DynamicStairPreview):
     return patch.astype("f"), np.concatenate(state).astype("f"), axes
 
   def adapt(self, obs, representation, times, aux):
+    if self.step < self.prefix:
+      self.observe_map(aux)
+      self.issued.append(self.raw[self.step].copy())
+      self.reference_root.append(self.raw[self.step, :3].copy())
+      self.phases.append(float(self.step))
+      self.phase = self.step + 1
+      self.clock = float(self.phase)
+      return
     if self.arm == "rule":
       return super().adapt(obs, representation, times, aux)
     self.observe_map(aux)
@@ -158,10 +168,16 @@ class ContactTrial(DynamicStairPreview):
       )
     edits = np.concatenate([np.zeros((1, 2, 10)), edits[0].numpy() * SCALE])
     priority = scores[0].argsort(descending=True).tolist()
-    for index in priority:
-      choice = self.build(now, events, axes, edits[index], index)
-      if choice is not None:
-        return choice
+    reasons = []
+    self.rejections[self.step] = reasons
+    for count in (2, 1):
+      for index in priority:
+        choice = self.build(
+          now, events[:count], axes, edits[index, :count], index, reasons
+        )
+        if choice is not None:
+          choice["verified_contacts"] = count
+          return choice
     # No observed valid landing: expire the moving window at swing onset.
     if self.last_phase is None and now < events[0][2] - self.period:
       return dict(kind="raw")
@@ -178,7 +194,7 @@ class ContactTrial(DynamicStairPreview):
       body=np.tile(pose[:3], (n, 1)),
     )
 
-  def build(self, now, events, axes, edits, index):
+  def build(self, now, events, axes, edits, index, reasons):
     land = np.array([e[0] for e in events])
     spans = np.diff(np.r_[now, land])
     ticks = np.maximum(1, np.round(spans * np.exp(edits[:, 2])))
@@ -186,7 +202,7 @@ class ContactTrial(DynamicStairPreview):
     wall = np.arange(max(self.horizon + 2, int(knots[-1]) + 2))
     phase = np.minimum(
       np.interp(wall, knots, np.r_[now, land]) + np.maximum(wall - knots[-1], 0),
-      len(self.raw) - 1,
+      land[-1] if len(events) == 1 else len(self.raw) - 1,
     )
     ids = np.rint(phase).astype(int)
     feet = sample_motion(self.xyz, phase)
@@ -200,16 +216,15 @@ class ContactTrial(DynamicStairPreview):
         + (taps * (self.half[side] + 0.006)) @ self.rot[at, side, :2, :2].T
       )
       z, known = self.sample(xy)
-      # A distant second step may still be occluded. Validate it on the next update.
       if not known.all():
-        if j == 0 or (known.any() and np.ptp(z[known]) > 0.026):
-          return None
-        offsets.append(np.zeros(3))
-        continue
+        reasons.append([index, j, "unknown", round(float(known.mean()), 2)])
+        return None
       if np.ptp(z) > 0.026:
+        reasons.append([index, j, "nonplanar", round(float(np.ptp(z)), 3)])
         return None
       dz = float(np.median(z) - self.clearance[at, side])
       if index == 0 and abs(dz) > 0.035:
+        reasons.append([index, j, "native_height", round(dz, 3)])
         return None
       shift = np.r_[dx, dz]
       offsets.append(shift)
@@ -217,7 +232,12 @@ class ContactTrial(DynamicStairPreview):
       release = 1 - smooth((phase - end) / max(1, at - off))
       feet[:, side] += smooth(u)[:, None] * release[:, None] * shift
       feet[:, side, 2] += np.sin(np.pi * u) ** 2 * edits[j, 3]
-    if index == 0 and self.native and abs(now - self.step) < 1e-5:
+    if (
+      index == 0
+      and self.native
+      and abs(now - self.step) < 1e-5
+      and (len(events) > 1 or land[0] >= now + self.period)
+    ):
       return dict(kind="raw")
     # Continue the stance correction that was already issued, until its toe-off.
     if self.last_phase is not None:
@@ -260,6 +280,7 @@ class ContactTrial(DynamicStairPreview):
         np.linalg.norm(feet[:, side] - hip, axis=1)[: int(knots[-1]) + 1]
         > self.leg_span[side] + 0.035
       ).any():
+        reasons.append([index, side, "reach"])
         return None
     if self.last_phase is not None:
       n = self.period

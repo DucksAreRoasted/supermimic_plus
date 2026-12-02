@@ -186,7 +186,7 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
   )
   clip, start = directory / "walk2_subject1.npz", STARTS / case / "starts.npz"
   torch.manual_seed(SEED)
-  p = ContactTrial(clip, arm, network, replay)
+  p = ContactTrial(clip, arm, network, replay, args.prefix)
   w = torch.load(TEACHER / "reference.pt", map_location="cpu", weights_only=True)
   s = torch.load(
     TEACHER / "whole_body/momentum.pt", map_location="cpu", weights_only=True
@@ -214,6 +214,7 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
   )
   stats = metrics(p, course, kind)
   stats.update(
+    prefix=args.prefix,
     terrain=kind,
     offset=offset,
     side=side,
@@ -235,6 +236,8 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
     floor=p.floor_load,
   )
   (folder / "metrics.json").write_text(json.dumps(stats, indent=2))
+  if p.rejections:
+    (folder / "candidate-audit.json").write_text(json.dumps(p.rejections))
   if args.mode == "collect":
     rows = labels(p, kind)
     if rows:
@@ -314,6 +317,7 @@ def main():
   cli.add_argument(
     "--terrain", nargs="+", choices=["up", "down", "gap"], default=["down", "up", "gap"]
   )
+  cli.add_argument("--prefix", type=int, choices=range(0, 41, 4), default=0)
   cli.add_argument("--offset", type=int, nargs="+")
   cli.add_argument("--side", choices=["left", "right"])
   args = cli.parse_args()
