@@ -22,6 +22,11 @@ def test_latched_drop_requires_observed_far_heel_and_toe(monkeypatch):
   planner.sample = lambda xy: (np.zeros(xy.shape[:-1]), np.zeros(xy.shape[:-1], bool))
   assert gap_options(planner, event, forward, 0.0, 28) is None
 
+  # A gentle downhill can also be 10 cm below the current stance height.
+  planner.sample = lambda xy: (-0.10 - 0.16 * xy[..., 0], np.ones(xy.shape[:-1], bool))
+  assert gap_options(planner, event, forward, 0.0, 28) is None
+  assert not planner.gap_events
+
   def terrain(xy):
     x = xy[..., 0]
     return -0.15 * ((x > 0) & (x < 0.3)), np.ones_like(x, bool)

@@ -23,6 +23,14 @@ def gap_options(planner, event, forward, level, duration, approach=False):
     deep = np.all(seen & (z < level - 0.085), axis=1)
     if not deep.any():
       return None
+    # A gradual descent can also lie well below a raised stance foot. Require
+    # a resolved lip within a short baseline on the approach side of the drop.
+    offsets = np.array([0.06, 0.10, 0.15])
+    lip_xy = xy[deep][:, None] - offsets[None, :, None, None] * forward
+    lip_z, lip_seen = planner.sample(lip_xy)
+    lip = lip_seen & (lip_z - z[deep][:, None] >= 0.075)
+    if not np.any(lip.all(axis=-1)):
+      return None
     planner.gap_events[land] = (xy[deep][-1].mean(0), level)
   if not approach:
     drop, level = planner.gap_events[land]
