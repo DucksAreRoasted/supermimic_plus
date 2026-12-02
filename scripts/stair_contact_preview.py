@@ -3,6 +3,7 @@
 import mujoco
 import numpy as np
 import torch
+from gap_footholds import eligible_footprint
 from scipy.spatial.transform import Rotation, Slerp
 from stair_reference import StairReference, smooth
 
@@ -54,7 +55,11 @@ class StairContactPreview(StairReference):
     z, known = self.sample(xy)
     height = np.median(z, axis=1)
     valid = (
-      known.all(1) & (np.ptp(z, axis=1) < 0.018) & (height >= min_z) & (height <= max_z)
+      eligible_footprint(self.support_region, xy)
+      & known.all(1)
+      & (np.ptp(z, axis=1) < 0.018)
+      & (height >= min_z)
+      & (height <= max_z)
     )
     if not valid.any():
       return None

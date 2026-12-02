@@ -27,9 +27,14 @@ class GapScene(TwoStepTerrain):
   width = 0.30
   depth = 0.15
 
-  @property
-  def forward(self):
-    return np.array([np.cos(self.heading), np.sin(self.heading)])
+  def support_region(self, xy):
+    """0 and 1 identify the two box tops. The exposed collision plane returns -1."""
+    dx, dy = xy[..., 0] - self.entry[0], xy[..., 1] - self.entry[1]
+    c, s = self.forward
+    along, across = dx * c + dy * s, dy * c - dx * s
+    near = (along >= -8) & (along <= 0) & (abs(across) <= 2)
+    far = (along >= self.width) & (along <= 8) & (abs(across) <= 2)
+    return near * 1 + far * 2 - 1
 
   def __call__(self, spec):
     plane = next(g for g in spec.geoms if g.type == mujoco.mjtGeom.mjGEOM_PLANE)
@@ -54,13 +59,7 @@ class GapScene(TwoStepTerrain):
       )
 
   def height_at(self, xy):
-    delta = xy - xy.new_tensor(self.entry)
-    along = delta @ xy.new_tensor(self.forward)
-    across = delta @ xy.new_tensor([-self.forward[1], self.forward[0]])
-    bank = (((along >= -8) & (along <= 0)) | ((along >= self.width) & (along <= 8))) & (
-      across.abs() <= 2
-    )
-    return (~bank).to(xy.dtype) * -self.depth
+    return (self.support_region(xy) < 0).to(xy.dtype) * -self.depth
 
 
 class DepthProbe(DynamicStairPreview):

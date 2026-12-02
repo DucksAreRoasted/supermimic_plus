@@ -4,7 +4,7 @@ import mujoco
 import numpy as np
 import torch
 from eval_g1_rolling_reference import PhaseLockedReference
-from gap_footholds import gap_pair
+from gap_footholds import eligible_footprint, gap_pair, sole_corners
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 from train_g1_online_terrain_ppo import contact_config
@@ -13,6 +13,8 @@ from supermimic.tasks.contact_edit import ContactEdit, select_edits
 
 
 class StairTrial(PhaseLockedReference):
+  support_region = None
+
   def configure(self, cfg):
     super().configure(cfg)
     extra = contact_config("stair_top_contact", "stair_top")
@@ -22,6 +24,8 @@ class StairTrial(PhaseLockedReference):
 
   def bind(self, sim, command, feet):
     super().bind(sim, command, feet)
+    course = sim.cfg.scene.spec_fn if hasattr(sim, "cfg") else None
+    self.support_region = getattr(course, "support_region", None)
     self.contacts.append(sim.scene["stair_top_contact"])
     self.loads = []
     self.floor_load = []
@@ -129,8 +133,13 @@ class StairReference(StairTrial):
     )
     taps = taps @ self.rot[land, f, :2, :2].T
     xy = center[:2] + shifts
-    z, known = self.sample(xy[:, None] + taps)
-    usable = known.all(1) & (np.ptp(z, axis=1) < 0.025)
+    footprint = xy[:, None] + taps
+    z, known = self.sample(footprint)
+    usable = (
+      eligible_footprint(self.support_region, footprint)
+      & known.all(1)
+      & (np.ptp(z, axis=1) < 0.025)
+    )
     choices = []
     for index in np.flatnonzero(usable):
       point = np.r_[xy[index], np.median(z[index])]
@@ -146,6 +155,8 @@ class StairReference(StairTrial):
     feet = self.actual_feet[-1] - self.origin
     heights, known = self.sample(feet[:, :2])
     supported = known & (self.contact_ticks >= 2) & (abs(heights - feet[:, 2]) < 0.04)
+    if self.support_region is not None:
+      supported &= self.support_region(feet[:, :2]) >= 0
     for height in np.sort(heights[supported]):
       if not self.levels or height > self.levels[-1] + 0.045:
         self.levels.append(float(height))
@@ -185,6 +196,11 @@ class StairReference(StairTrial):
         at, side, off, _ = e
         duration = max(4, at - prev)
         cached = self.edits.get(at)
+        if cached is not None and not eligible_footprint(
+          self.support_region, sole_corners(self, e, cached.point[:2])
+        ):
+          del self.edits[at]
+          cached = None
         if cached is not None and now >= (off + at) / 2:
           options.append([cached])
         else:
@@ -227,6 +243,17 @@ class StairReference(StairTrial):
           self.edits.pop(land_id, None)
       if not selected and self.contact.all() and now <= pending[0][2] + 1:
         stop_at = max(now, float(pending[0][2] - 1))
+      # Never advance into an unplanned nominal touchdown on a forbidden surface,
+      # even when the depth map or stance signal is insufficient to detect a lip.
+      if self.support_region is not None:
+        for e in pending[len(selected) :]:
+          at, side, off, _ = e
+          corners = sole_corners(self, e, self.centers[at, side, :2])
+          if not eligible_footprint(self.support_region, corners):
+            log["forbidden_nominal_land"] = at
+            stop = max(now, float(off - 1))
+            stop_at = stop if stop_at is None else min(stop_at, stop)
+            break
       for e, choice in zip(pending[: len(selected)], selected, strict=True):
         self.edits[e[0]] = choice
         log["events"].append(
@@ -369,7 +396,11 @@ class StairReference(StairTrial):
       poses[:k, 3:7] /= np.linalg.norm(poses[:k, 3:7], axis=1, keepdims=True)
     if (
       self.last is not None
-      and log.get("gap_action") is not None
+      and pending
+      and (
+        log.get("gap_action") is not None
+        or log.get("forbidden_nominal_land") == pending[0][0]
+      )
       and not selected
       and now >= pending[0][2]
     ):

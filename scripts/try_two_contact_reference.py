@@ -28,7 +28,7 @@ SEED = 42
 EPOCHS = 140
 
 
-class Descent(GapScene):
+class Descent(TwoStepTerrain):
   """Same two 8-cm drops and 36-cm middle tread as the paired obstacle panel."""
 
   def __call__(self, spec):

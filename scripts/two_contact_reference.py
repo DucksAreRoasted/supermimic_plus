@@ -2,6 +2,7 @@
 
 import numpy as np
 import torch
+from gap_footholds import eligible_footprint, sole_corners
 from scipy.interpolate import CubicHermiteSpline
 from scipy.spatial.transform import Rotation
 from stair_dynamic_preview import DynamicStairPreview
@@ -55,7 +56,7 @@ class ContactNetwork(nn.Module):
 
 
 class ContactTrial(DynamicStairPreview):
-  """Use live depth for features. Training labels and terrain truth stay outside."""
+  """Use live depth for features and the course support mask to veto unsafe landings."""
 
   def __init__(self, clip, arm, network=None, replay=None, prefix=0):
     super().__init__(clip, True)
@@ -159,6 +160,13 @@ class ContactTrial(DynamicStairPreview):
         feet=self.targets[ids],
         body=self.body_path[ids],
       )
+    if self.support_region is not None:
+      for event in self.events:
+        land, side, off, _ = event
+        if off - self.period <= now < land and not eligible_footprint(
+          self.support_region, sole_corners(self, event, self.centers[land, side, :2])
+        ):
+          return self.hold(now)
     return dict(kind="raw")
 
   def select(self, now, events, patch, state, axes):
@@ -181,6 +189,9 @@ class ContactTrial(DynamicStairPreview):
     # No observed valid landing: expire the moving window at swing onset.
     if self.last_phase is None and now < events[0][2] - self.period:
       return dict(kind="raw")
+    return self.hold(now)
+
+  def hold(self, now):
     t = min(now, len(self.raw) - 1)
     pose = self.last[self.period] if self.last_phase is not None else self.raw[int(t)]
     from probe_g1_ankle_optimization import geometry
@@ -216,6 +227,9 @@ class ContactTrial(DynamicStairPreview):
         + (taps * (self.half[side] + 0.006)) @ self.rot[at, side, :2, :2].T
       )
       z, known = self.sample(xy)
+      if not eligible_footprint(self.support_region, xy):
+        reasons.append([index, j, "forbidden_support"])
+        return None
       if not known.all():
         reasons.append([index, j, "unknown", round(float(known.mean()), 2)])
         return None

@@ -5,6 +5,7 @@ from collections import deque
 import mujoco
 import numpy as np
 import torch
+from gap_footholds import eligible_footprint
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from stair_reference import StairReference, smooth
@@ -101,9 +102,15 @@ class RecoveringStairReference(StairReference):
       self.half[foot] + 0.01
     )
     # The recovery targets a flat sole with this heading.
-    z, known = self.sample(xy[:, None] + taps @ np.stack((forward, lateral)))
+    footprint = xy[:, None] + taps @ np.stack((forward, lateral))
+    z, known = self.sample(footprint)
     heights = np.median(z, axis=1)
-    ok = known.all(1) & (np.ptp(z, axis=1) < 0.025) & (abs(heights - height) < 0.025)
+    ok = (
+      eligible_footprint(self.support_region, footprint)
+      & known.all(1)
+      & (np.ptp(z, axis=1) < 0.025)
+      & (abs(heights - height) < 0.025)
+    )
     reference = (
       prior.point[:2]
       if level == "tread"

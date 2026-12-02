@@ -126,6 +126,15 @@ class StepTrenchTerrain(IrregularWalkTerrain):
              (0.05 if i % 2 == 0 else -0.05) * self.obstacle_scale)
             for i, c in enumerate(centers) if abs(c) > 0.45]
 
+  def support_region(self, xy):
+    """Label strips separated by designed trenches; -1 marks forbidden support."""
+    x, y = xy[..., 0], xy[..., 1]
+    cuts = [(c, w) for c, w, dz in self.bands() if dz < 0]
+    region = np.searchsorted([c for c, _ in cuts], x)
+    for center, half_width in cuts:
+      region = np.where(abs(x - center) <= half_width, -1, region)
+    return np.where(abs(y) <= self.half_width, region, 0)
+
   def surface(self):
     z = np.maximum(super().surface(), 0)
     x = np.arange(-self.half_cells, self.half_cells + 1) * self.cell_size
@@ -236,9 +245,13 @@ class TwoStepTerrain(WalkTerrain):
   platform: float = 3.0
   half_width: float = 0.5
 
+  @property
+  def forward(self):
+    return np.array([np.cos(self.heading), np.sin(self.heading)])
+
   def __call__(self, spec):
     plane = next(g for g in spec.geoms if g.type == mujoco.mjtGeom.mjGEOM_PLANE)
-    forward = np.array([np.cos(self.heading), np.sin(self.heading)])
+    forward = self.forward
     for name, start, end, height in (
       ("walking_surface", 0.0, self.tread, self.rise),
       ("stair_top", self.tread, self.tread + self.platform, 2 * self.rise),

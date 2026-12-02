@@ -5,11 +5,26 @@ import numpy as np
 from supermimic.tasks.contact_edit import ContactEdit
 
 
+def eligible_footprint(region, xy):
+  """All sampled points (including every corner) must belong to one allowed bank."""
+  if region is None:
+    return np.ones(xy.shape[:-2], dtype=bool)
+  labels = region(xy)
+  return (labels[..., 0] >= 0) & (labels == labels[..., :1]).all(axis=-1)
+
+
+def sole_corners(planner, event, center):
+  land, side, *_ = event
+  corners = np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]]) * planner.half[side]
+  return center + corners @ planner.rot[land, side, :2, :2].T
+
+
 def gap_options(planner, event, forward, level, duration, approach=False):
-  """None means ordinary terrain; an empty list means a witnessed drop with no safe contact."""
+  """Return None on ordinary terrain or an empty list for a gap without a safe contact."""
   land, side, *_ = event
   center = planner.centers[land, side, :2]
   lateral = np.array([-forward[1], forward[0]])
+  region = getattr(planner, "support_region", None)
   if not approach and land not in planner.gap_events:
     # Require a measured depression inside the nominal sole, across its walking line.
     # Unknown depth alone cannot establish there is a gap.
@@ -21,17 +36,24 @@ def gap_options(planner, event, forward, level, duration, approach=False):
     )
     z, seen = planner.sample(xy)
     deep = np.all(seen & (z < level - 0.085), axis=1)
-    if not deep.any():
-      return None
-    # A gradual descent can also lie well below a raised stance foot. Require
-    # a resolved lip within a short baseline on the approach side of the drop.
-    offsets = np.array([0.06, 0.10, 0.15])
-    lip_xy = xy[deep][:, None] - offsets[None, :, None, None] * forward
-    lip_z, lip_seen = planner.sample(lip_xy)
-    lip = lip_seen & (lip_z - z[deep][:, None] >= 0.075)
-    if not np.any(lip.all(axis=-1)):
-      return None
-    planner.gap_events[land] = (xy[deep][-1].mean(0), level)
+    drop = None
+    if deep.any():
+      # Resolve an abrupt lip to distinguish the drop from a gradual descent.
+      offsets = np.array([0.06, 0.10, 0.15])
+      lip_xy = xy[deep][:, None] - offsets[None, :, None, None] * forward
+      lip_z, lip_seen = planner.sample(lip_xy)
+      lip = lip_seen & (lip_z - z[deep][:, None] >= 0.075)
+      if np.any(lip.all(axis=-1)):
+        drop = xy[deep][-1].mean(0)
+    if drop is None:
+      # A designated gap also forbids shallow bottoms. This veto never
+      # supplies a missing observation of the landing surface.
+      if region is None or eligible_footprint(
+        region, sole_corners(planner, event, center)
+      ):
+        return None
+      drop = center.copy()
+    planner.gap_events[land] = (drop, level)
   if not approach:
     drop, level = planner.gap_events[land]
 
@@ -43,8 +65,14 @@ def gap_options(planner, event, forward, level, duration, approach=False):
   taps = np.array(np.meshgrid(np.linspace(-1, 1, 9), [-1, 0, 1])).reshape(2, -1).T
   margin = np.array([0.025 if approach else 0.045, 0.015])
   taps = (taps * (planner.half[side] + margin)) @ planner.rot[land, side, :2, :2].T
-  z, seen = planner.sample(centers[:, None] + taps)
-  safe = seen.all(1) & (np.abs(z - level).max(1) < 0.025) & (np.ptp(z, axis=1) < 0.020)
+  xy = centers[:, None] + taps
+  z, seen = planner.sample(xy)
+  safe = (
+    eligible_footprint(region, xy)
+    & seen.all(1)
+    & (np.abs(z - level).max(1) < 0.025)
+    & (np.ptp(z, axis=1) < 0.020)
+  )
   if not approach:
     safe &= (centers - drop) @ forward > planner.half[side, 0]
   cost = ds.ravel() ** 2 + 2 * ls.ravel() ** 2
@@ -81,7 +109,11 @@ def gap_pair(planner, pending, previous, support):
   forward = direction / norm
   # Ankle height varies with gait; use the observed surface by the supporting sole.
   sites = planner.actual_feet[-1] - planner.origin
-  stance = np.flatnonzero(planner.contact_ticks >= 2)
+  loaded = planner.contact_ticks >= 2
+  region = getattr(planner, "support_region", None)
+  if region is not None:
+    loaded &= region(sites[:, :2]) >= 0
+  stance = np.flatnonzero(loaded)
   if len(stance):
     level = float(sites[stance, 2].min())
     planner.bank_level = level
