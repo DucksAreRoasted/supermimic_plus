@@ -57,3 +57,56 @@ def test_handoff_targets_real_wall_time_and_phase_boundary_forces(monkeypatch):
   )
   jump = matrix @ np.array([1.0, 0.0, 1.0, 0.0, 1.0, 1.0])
   assert np.linalg.norm(jump) > np.linalg.norm(residual)
+
+
+def test_release_preserves_planted_and_swing_boundary_velocities(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from tcrs_descent_refinement import release_position
+
+  anchor = np.array([-0.03, 0.05, 0.08])
+  velocity = np.array([0.01, -0.02, 0.005])
+  duration = 8
+
+  def position(t):
+    return release_position(t * velocity, anchor, velocity, duration, t)
+
+  h = 1e-5
+  np.testing.assert_allclose(position(0), anchor)
+  np.testing.assert_allclose(position(duration), duration * velocity)
+  np.testing.assert_allclose((position(h) - position(0)) / h, 0.0, atol=1e-6)
+  np.testing.assert_allclose(
+    (position(duration) - position(duration - h)) / h, velocity, atol=1e-6
+  )
+
+
+def test_final_pelvis_projection_limits_realized_spike(monkeypatch):
+  from types import SimpleNamespace
+
+  import mujoco
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from tcrs_descent_refinement import (
+    DT,
+    PELVIS_XY_ACCELERATION_BUDGET,
+    limit_pelvis_acceleration,
+  )
+
+  model = mujoco.MjModel.from_xml_string(
+    '<mujoco><worldbody><body><freejoint/><geom size=".1"/></body></worldbody></mujoco>'
+  )
+  planner = SimpleNamespace(
+    ik=SimpleNamespace(model=model, data=mujoco.MjData(model), ankles=[0, 0]),
+    solve_leg=lambda *_: None,
+  )
+  source = np.tile(model.qpos0, (9, 1))
+  edited = source.copy()
+  edited[4, :2] = [0.008, -0.016]
+  target = np.zeros((9, 2, 3))
+  rotations = np.tile(np.eye(3), (9, 2, 1, 1))
+  result = limit_pelvis_acceleration(planner, source, edited, target, rotations)
+  assert abs(result[4, 1]) > 0.0001
+  assert (
+    abs(np.diff(result[:, :2], n=2, axis=0)).max()
+    <= PELVIS_XY_ACCELERATION_BUDGET * DT**2 + 1e-8
+  )
+  np.testing.assert_array_equal(result[[0, 1, -2, -1]], source[[0, 1, -2, -1]])

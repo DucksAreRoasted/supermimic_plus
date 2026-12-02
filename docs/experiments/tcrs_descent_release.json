@@ -1,0 +1,232 @@
+{
+  "scene_sha256": "383f693b940a97a616b61bc15bfb1fa5915368a94aeb2cf7477d33cc47ebb4e1",
+  "previous_revision": "1f1a3392866d66c328c613b3bcdbb2b26e2ca437",
+  "rate_hz": 50,
+  "phase_events": [
+    40,
+    66,
+    68,
+    92,
+    94
+  ],
+  "wall_frames": [
+    40,
+    71,
+    81,
+    108,
+    110
+  ],
+  "two_contact_shift_frames": [
+    1,
+    1
+  ],
+  "additional_wall_frames": [
+    4,
+    8,
+    4,
+    0
+  ],
+  "release_frames": 4,
+  "pelvis_acceleration_budget_m_s2_per_axis": 6,
+  "arms": {
+    "previous": {
+      "duration_s": 5.3,
+      "window_s": 1.4000000000000001,
+      "counts": {
+        "infeasible": 52,
+        "penetration": 1,
+        "pass": 17
+      },
+      "longest_failed_frames": 28,
+      "failed_spans": [
+        [
+          40,
+          67
+        ],
+        [
+          84,
+          94
+        ],
+        [
+          96,
+          109
+        ]
+      ],
+      "left_majority_spans": [
+        [
+          75,
+          83
+        ]
+      ],
+      "right_majority_spans": [
+        [
+          68,
+          83
+        ]
+      ],
+      "transfer": null,
+      "landing_xy_error_mm": {
+        "92": 0.00637137906712322,
+        "66": 0.1423467760121287
+      },
+      "whole_clip_counts": {
+        "penetration": 6,
+        "no_contact": 108,
+        "infeasible": 129,
+        "pass": 21
+      },
+      "max_joint_limit_violation_rad": 0.0030770720481873015,
+      "f41_n": 1021.6571267344983,
+      "peak_38_48_n": 1021.6571267344983,
+      "peak_40_109_n": 1021.6571267344983,
+      "f41_pelvis_xy_m_s2": [
+        17.60372519479546,
+        -11.704143165197634
+      ],
+      "f40_42_knee_deg": [
+        9.988483588008478,
+        1.8017830336969842,
+        16.21154437017474
+      ],
+      "f41_translation_feasible": false,
+      "f41_force_roll_pitch_feasible": false,
+      "f41_required_fz_n": 215.43352114057046,
+      "f41_moment_gap_equivalent_mm": null,
+      "pelvis_xy_peak_40_109_m_s2": 36.19530240005228
+    },
+    "release_only": {
+      "duration_s": 5.3,
+      "window_s": 1.4000000000000001,
+      "counts": {
+        "infeasible": 51,
+        "penetration": 1,
+        "pass": 18
+      },
+      "longest_failed_frames": 28,
+      "failed_spans": [
+        [
+          40,
+          67
+        ],
+        [
+          83,
+          93
+        ],
+        [
+          96,
+          106
+        ],
+        [
+          108,
+          109
+        ]
+      ],
+      "left_majority_spans": [
+        [
+          75,
+          82
+        ]
+      ],
+      "right_majority_spans": [
+        [
+          68,
+          82
+        ]
+      ],
+      "transfer": null,
+      "landing_xy_error_mm": {
+        "92": 0.04539155731883219,
+        "66": 0.18801575789816874
+      },
+      "whole_clip_counts": {
+        "penetration": 6,
+        "no_contact": 108,
+        "infeasible": 129,
+        "pass": 21
+      },
+      "max_joint_limit_violation_rad": 0.0030770720481873015,
+      "f41_n": 22.006987362297497,
+      "peak_38_48_n": 441.8572132126206,
+      "peak_40_109_n": 681.5594263420448,
+      "f41_pelvis_xy_m_s2": [
+        -0.6376767982509481,
+        4.517584443312905
+      ],
+      "f40_42_knee_deg": [
+        4.52656853500196,
+        20.268721432979014,
+        36.09512834070044
+      ],
+      "f41_translation_feasible": true,
+      "f41_force_roll_pitch_feasible": false,
+      "f41_required_fz_n": 512.0780976201448,
+      "f41_moment_gap_equivalent_mm": 52.20838636288557,
+      "pelvis_xy_peak_40_109_m_s2": 28.998304865814283
+    },
+    "both": {
+      "duration_s": 5.3,
+      "window_s": 1.4000000000000001,
+      "counts": {
+        "infeasible": 52,
+        "penetration": 1,
+        "pass": 17
+      },
+      "longest_failed_frames": 28,
+      "failed_spans": [
+        [
+          40,
+          67
+        ],
+        [
+          83,
+          93
+        ],
+        [
+          96,
+          109
+        ]
+      ],
+      "left_majority_spans": [
+        [
+          75,
+          82
+        ]
+      ],
+      "right_majority_spans": [
+        [
+          68,
+          82
+        ]
+      ],
+      "transfer": null,
+      "landing_xy_error_mm": {
+        "92": 0.0020669715787949845,
+        "66": 0.18801575789816874
+      },
+      "whole_clip_counts": {
+        "penetration": 6,
+        "no_contact": 108,
+        "infeasible": 132,
+        "pass": 18
+      },
+      "max_joint_limit_violation_rad": 0.0030770720481873015,
+      "f41_n": 22.01539233114063,
+      "peak_38_48_n": 440.662802318968,
+      "peak_40_109_n": 807.7617589116522,
+      "f41_pelvis_xy_m_s2": [
+        -0.6380606015043716,
+        4.518477113865382
+      ],
+      "f40_42_knee_deg": [
+        4.52656853500196,
+        20.268672330071976,
+        36.095146166925396
+      ],
+      "f41_translation_feasible": true,
+      "f41_force_roll_pitch_feasible": false,
+      "f41_required_fz_n": 512.0842565316227,
+      "f41_moment_gap_equivalent_mm": 52.18474428773152,
+      "pelvis_xy_peak_40_109_m_s2": 11.763766557903548
+    }
+  }
+}

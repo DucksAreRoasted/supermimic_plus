@@ -13,6 +13,8 @@ from scipy.spatial.transform import Rotation, Slerp
 from stair_centroidal_preview import generalized_velocities
 
 DT = 0.02
+SWING_RELEASE_FRAMES = 4
+PELVIS_XY_ACCELERATION_BUDGET = 6.0  # m/s² per axis on the refinement clock
 
 
 @dataclass
@@ -84,10 +86,17 @@ def infer_stances(ik, source, nominal):
   return stances
 
 
+def release_position(nominal, offset, initial_velocity, duration, elapsed):
+  """Cubic Hermite bridge from a planted foot to the nominal swing (units: frames)."""
+  u = elapsed / duration
+  return nominal + (1 - u) ** 2 * ((1 + 2 * u) * offset - elapsed * initial_velocity)
+
+
 def contact_fit(planner, nominal, stances, begin, end):
   """Fit the two soles over an inclusive window, blending back to TCRS at its ends."""
   ik = planner.ik
   ankles, rotations, _ = geometry(ik, nominal)
+  nominal_ankles = ankles.copy()
   result = nominal.copy()
   for foot in (0, 1):
     spans = [s for s in stances if s.foot == foot]
@@ -104,6 +113,24 @@ def contact_fit(planner, nominal, stances, begin, end):
         continue
       weight = weight**3 * (10 - 15 * weight + 6 * weight**2)
       pos = ankles[t, foot] + weight * (stance.ankle - ankles[t, foot])
+      if t >= stance.end:
+        last = stance.end - 1
+        next_on = min((s.begin for s in spans if s.begin > last), default=len(nominal))
+        # Rejoin nominal before the next landing blend starts; short swings
+        # retain the existing two-contact interpolation.
+        join = last + SWING_RELEASE_FRAMES
+        if begin + 8 <= last and join <= min(end - 10, next_on - 8):
+          path = nominal_ankles[:, foot]
+          velocity = (path[last + 1] - path[last - 1]) / 2
+          pos[:2] = path[t, :2]
+          if t < join:
+            pos[:2] = release_position(
+              path[t, :2],
+              stance.ankle[:2] - path[last, :2],
+              velocity[:2],
+              join - last,
+              t - last,
+            )
       rot = Rotation.from_matrix(stance.rotation @ rotations[t, foot].T)
       orientation = (
         Rotation.from_rotvec(weight * rot.as_rotvec()).as_matrix() @ rotations[t, foot]
@@ -465,5 +492,67 @@ def refine(planner, nominal, phase, stances, begin, end, *, handoff=False):
     if not improved:
       break
   out = nominal.copy()
-  out[begin : end + 1] = best
+  original = nominal[begin : end + 1]
+  final = limit_pelvis_acceleration(planner, original, best, feet, rot)
+  out[begin : end + 1] = final
+  history[-1]["selection_cost"] = realized_cost(
+    ik, final, phase[begin : end + 1], stances, handoff
+  )
   return out, history
+
+
+def limit_pelvis_acceleration(planner, original, edited, feet, rotations):
+  """Retain as much of each IK correction as the horizontal acceleration bound permits."""
+  n = len(original)
+  second = sparse.diags(
+    [np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)], [0, 1, 2], shape=(n - 2, n)
+  )
+  # In millimetres, enforce a per-axis budget on the final (not incremental)
+  # second difference. An already faster nominal motion remains a feasible fallback.
+  base = second @ (1000 * original[:, :2])
+  limit = np.maximum(np.abs(base), PELVIS_XY_ACCELERATION_BUDGET * DT**2 * 1000)
+  delta = (edited[:, :2] - original[:, :2]) * 1000
+  eye = sparse.eye(n, format="csc")
+  matrix = sparse.vstack(
+    (second @ sparse.diags(delta[:, 0]), second @ sparse.diags(delta[:, 1]), eye),
+    format="csc",
+  )
+  lower = np.r_[(-limit - base).T.ravel(), np.zeros(n)]
+  upper = np.r_[(limit - base).T.ravel(), np.ones(n)]
+  solver = osqp.OSQP()
+  solver.setup(
+    P=eye,
+    q=-np.ones(n),
+    A=matrix,
+    l=lower,
+    u=upper,
+    eps_abs=1e-6,
+    eps_rel=1e-7,
+    max_iter=20000,
+    verbose=False,
+  )
+  ik = planner.ik
+  while True:
+    sol = solver.solve(raise_error=False)
+    if sol.info.status_val not in (1, 2):
+      raise RuntimeError("Pelvis correction projection: " + sol.info.status)
+    blend = np.clip(sol.x, 0, upper[-n:])
+    result = edited.copy()
+    failed = []
+    for i in np.flatnonzero(blend < 1 - 1e-7):
+      if blend[i] < 1e-7:
+        result[i] = original[i]
+        continue
+      # refine only changes translations and scalar joint coordinates.
+      result[i] = original[i] + blend[i] * (edited[i] - original[i])
+      for side in (0, 1):
+        planner.solve_leg(result[i], side, feet[i, side], rotations[i, side])
+      ik.data.qpos[:] = result[i]
+      mujoco.mj_kinematics(ik.model, ik.data)
+      if np.linalg.norm(ik.data.xpos[ik.ankles] - feet[i], axis=1).max() > 0.0006:
+        failed.append(i)
+    if not failed:
+      return result
+    # Pin unreachable frames to nominal and resolve their neighbours together.
+    upper[np.asarray(failed) + 2 * (n - 2)] = 0
+    solver.update(u=upper)
