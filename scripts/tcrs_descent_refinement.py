@@ -1,0 +1,406 @@
+"""Foot-placement-preserving refinement of an offline G1 TCRS descent clip."""
+
+from dataclasses import dataclass
+
+import mujoco
+import numpy as np
+import osqp
+from probe_g1_ankle_optimization import geometry
+from scipy import sparse
+from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
+from scipy.spatial.transform import Rotation, Slerp
+from stair_centroidal_preview import generalized_velocities
+
+DT = 0.02
+
+
+@dataclass
+class Stance:
+  foot: int
+  begin: int
+  end: int  # exclusive, in source frames
+  center: np.ndarray
+  rotation: np.ndarray
+  ankle: np.ndarray
+  surface: int
+
+
+def terrain_hit(model, data, xy):
+  group = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
+  geom = np.array([-1], dtype=np.int32)
+  normal = np.zeros(3)
+  distance = mujoco.mj_ray(
+    model,
+    data,
+    np.r_[xy, 5.0],
+    np.array([0.0, 0.0, -1.0]),
+    group,
+    True,
+    -1,
+    geom,
+    normal,
+  )
+  if distance < 0 or normal[2] < 0.99:
+    raise ValueError("Expected a horizontal stair surface below the sample")
+  return 5.0 - distance, int(geom[0])
+
+
+def runs(mask):
+  edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+  return list(zip(edges[::2], edges[1::2], strict=True))
+
+
+def infer_stances(ik, source, nominal):
+  """Use the LAFAN contact clock and the actual TCRS sole center at each landing."""
+  ankles, _, soles = geometry(ik, source)
+  low = soles[..., 2].min(axis=(-1, -2))
+  slow = np.linalg.norm(np.gradient(ankles, axis=0) / DT, axis=-1) < 0.45
+  ankles, rotations, soles = geometry(ik, nominal)
+  soles = soles.reshape(len(nominal), 2, -1, 3)
+  mujoco.mj_forward(ik.model, ik.data)
+  stances = []
+  for foot in (0, 1):
+    for begin, end in runs(slow[:, foot] & (low[:, foot] < 0.035)):
+      if end - begin < 4:
+        continue
+      points = soles[begin, foot]
+      rotation = rotations[begin, foot]
+      yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
+      flat = Rotation.from_euler("z", yaw).as_matrix()
+      center = points.mean(0)
+      height, surface = terrain_hit(ik.model, ik.data, center[:2])
+      # sole_points subtracts the capsule radius in world Z. Rotate the
+      # physical capsule centers, then subtract that radius at the new pose.
+      radii = np.repeat(ik.model.geom_size[ik.geom[foot], 0], 5)
+      offsets = points - ankles[begin, foot]
+      offsets[:, 2] += radii
+      offsets = offsets @ rotation @ flat.T
+      offsets[:, 2] -= radii
+      ankle = np.r_[center[:2] - offsets[:, :2].mean(0), height - offsets[:, 2].min()]
+      stances.append(
+        Stance(foot, int(begin), int(end), center[:2], flat, ankle, surface)
+      )
+  return stances
+
+
+def contact_fit(planner, nominal, stances, begin, end):
+  """Fit the two soles over an inclusive window, blending back to TCRS at its ends."""
+  ik = planner.ik
+  ankles, rotations, _ = geometry(ik, nominal)
+  result = nominal.copy()
+  for foot in (0, 1):
+    spans = [s for s in stances if s.foot == foot]
+    for t in range(begin, end + 1):
+
+      def distance(s, t=t):
+        return max(s.begin - t, t - (s.end - 1), 0)
+
+      stance = min(spans, key=distance)
+      weight = np.clip(
+        min((t - begin) / 8, (end - t) / 10, 1 - distance(stance) / 8), 0, 1
+      )
+      if weight <= 0:
+        continue
+      weight = weight**3 * (10 - 15 * weight + 6 * weight**2)
+      pos = ankles[t, foot] + weight * (stance.ankle - ankles[t, foot])
+      rot = Rotation.from_matrix(stance.rotation @ rotations[t, foot].T)
+      orientation = (
+        Rotation.from_rotvec(weight * rot.as_rotvec()).as_matrix() @ rotations[t, foot]
+      )
+      ankles[t, foot] = pos
+      rotations[t, foot] = orientation
+
+  def fit_at(t, drop):
+    pose = nominal[t].copy()
+    pose[2] -= drop
+    for foot in (0, 1):
+      planner.solve_leg(pose, foot, ankles[t, foot], rotations[t, foot])
+    ik.data.qpos[:] = pose
+    mujoco.mj_kinematics(ik.model, ik.data)
+    err = np.linalg.norm(ik.data.xpos[ik.ankles] - ankles[t], axis=1).max()
+    return pose, err
+
+  # At fixed pelvis height some retargeted legs are already at full extension.
+  # Use only vertical kinematic accommodation; both horizontal targets stay fixed.
+  needed = np.zeros(len(nominal))
+  for t in range(begin + 1, end):
+    for drop in np.arange(0, 0.151, 0.005):
+      _, err = fit_at(t, drop)
+      if err < 0.00045:
+        needed[t] = drop
+        break
+    else:
+      raise ValueError(f"Foot placement is unreachable at source frame {t}")
+  envelope = gaussian_filter1d(maximum_filter1d(needed, size=9), 2)
+  for t in range(begin + 1, end):
+    result[t], err = fit_at(t, max(needed[t], envelope[t]))
+    if err > 0.0007:
+      result[t], _ = fit_at(t, needed[t])
+  return result
+
+
+def warp(poses, knots, delays):
+  """Redistribute time between events. Both endpoints and the total duration are fixed."""
+  knots = np.asarray(knots)
+  wall = knots + np.asarray(delays)
+  if np.any(np.diff(wall) <= 0):
+    raise ValueError("Contact events must remain ordered")
+  phase = PchipInterpolator(wall, knots)(np.arange(len(poses)))
+  idx = np.minimum(phase.astype(int), len(poses) - 2)
+  u = (phase - idx)[:, None]
+  out = (1 - u) * poses[idx] + u * poses[idx + 1]
+  out[:, 3:7] = Slerp(
+    np.arange(len(poses)), Rotation.from_quat(poses[:, 3:7], scalar_first=True)
+  )(phase).as_quat(scalar_first=True)
+  exact = phase == np.rint(phase)
+  out[exact] = poses[np.rint(phase[exact]).astype(int)]
+  return out, phase
+
+
+def linearized_balance(ik, poses, phase, stances):
+  """Linearize full floating-base inverse dynamics along foot-preserving pose edits.
+
+  Free coordinates (in cm / centiradians) translate the pelvis or rotate the
+  waist. Leg corrections preserve both ankle frames. Independent nonnegative
+  friction-pyramid generators model load sharing across the soles.
+  """
+  m, d = ik.model, ik.data
+  speed = generalized_velocities(m, poses, DT)
+  actuator = m.jnt_dofadr[m.actuator_trnid[:, 0]]
+  if not (np.all(m.actuator_forcelimited) and np.all(m.actuator_gear[:, 0] == 1)):
+    raise ValueError("Requires torque-limited direct-drive joints")
+  waist = [
+    m.joint("robot/waist_" + axis + "_joint").id for axis in ("yaw", "roll", "pitch")
+  ]
+  weight = -m.body_subtreemass[m.body("robot/pelvis").id] * m.opt.gravity[2]
+  mass = np.empty((m.nv, m.nv))
+  jac = np.empty((6, m.nv))
+  maps, inertia, forces, required = [], [], [], []
+  for i, pose in enumerate(poses):
+    d.qpos[:] = pose
+    d.qvel[:] = (speed[max(0, i - 1)] + speed[min(i, len(speed) - 1)]) / 2
+    mujoco.mj_forward(m, d)
+    B = np.zeros((m.nv, 6))
+    B[:3, :3] = np.eye(3)
+    B[m.jnt_dofadr[waist], 3:] = np.eye(3)
+    for side, ankle in enumerate(ik.ankles):
+      mujoco.mj_jacBody(m, d, jac[:3], jac[3:], ankle)
+      leg = jac[:, ik.daddr[side]]
+      B[ik.daddr[side]] = np.linalg.lstsq(leg, -jac @ B, rcond=0.015)[0]
+    maps.append(B * 0.01)
+    mujoco.mj_fullM(m, d, mass)
+    inertia.append(mass.copy())
+    if not 0 < i < len(poses) - 1:
+      continue
+    rhs = mass @ ((speed[i] - speed[i - 1]) / DT) + d.qfrc_bias - d.qfrc_passive
+    required.append(rhs)
+    cols = []
+    pts = ik.sole_points().reshape(2, -1, 3)
+    for s in stances:
+      if not s.begin <= phase[i] < s.end:
+        continue
+      sole = pts[s.foot]
+      # Four extremal material samples, inside the physical foot polygon.
+      axes = (sole[:, :2] - s.center) @ s.rotation[:2, :2]
+      ids = np.unique(
+        [
+          np.argmax(axes @ direction)
+          for direction in ((1, 1), (1, -1), (-1, 1), (-1, -1))
+        ]
+      )
+      mu = min(m.geom_friction[ik.geom[s.foot], 0].min(), m.geom_friction[s.surface, 0])
+      rays = np.array([[mu, 0, 1], [-mu, 0, 1], [0, mu, 1], [0, -mu, 1]])
+      # Leave a pressure-point margin for the nonlinear IK and force audit.
+      for site in 0.85 * sole[ids] + 0.15 * sole[ids].mean(0):
+        mujoco.mj_jac(m, d, jac[:3], jac[3:], site, int(ik.ankles[s.foot]))
+        cols.append(jac[:3].T @ rays.T * weight)
+    forces.append(np.column_stack(cols) if cols else np.zeros((m.nv, 0)))
+  n = len(poses)
+  dd = sparse.diags(
+    [np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)], [0, 1, 2], shape=(n - 2, n)
+  )
+  A = (
+    sparse.block_diag(inertia[1:-1])
+    @ sparse.kron(dd, sparse.eye(m.nv))
+    @ sparse.block_diag(maps)
+    / DT**2
+  )
+  F = sparse.block_diag(forces, format="csr")
+  G = sparse.hstack([A, -F], format="csr")
+  base = (np.arange(n - 2)[:, None] * m.nv + np.arange(6)).ravel()
+  act = (np.arange(n - 2)[:, None] * m.nv + actuator).ravel()
+  rhs = np.asarray(required).ravel()
+  normal = np.tile([weight] * 3 + [weight * 0.2] * 3, n - 2)
+  base_map = sparse.diags(1 / normal) @ G[base]
+  torques = np.tile(m.actuator_forcerange[:, 1], n - 2)
+  effort = sparse.diags(1 / torques) @ G[act]
+  return (
+    base_map,
+    rhs[base] / normal,
+    effort,
+    rhs[act] / torques,
+    np.tile(m.actuator_forcerange[:, 0], n - 2) / torques,
+    waist,
+    np.asarray(maps),
+  )
+
+
+def realized_cost(ik, q, phase, stances):
+  """Refit forces to the nonlinear, IK-realized poses before scoring a time law."""
+  A, r, E, t, lower, _, _ = linearized_balance(ik, q, phase, stances)
+  F = A[:, len(q) * 6 :].tocsc()
+  T = E[:, len(q) * 6 :]
+  nf, na = F.shape[1], len(t)
+  eye = sparse.eye(na)
+  H = sparse.block_diag((F.T @ F + 0.000015 * sparse.eye(nf), 10 * eye))
+  gradient = np.r_[F.T @ r, np.zeros(na)]
+  bounds = sparse.vstack(
+    [sparse.eye(nf + na), sparse.hstack((T, -eye)), sparse.hstack((-T, -eye))],
+    format="csc",
+  )
+  solver = osqp.OSQP()
+  solver.setup(
+    P=sparse.triu(H, format="csc"),
+    q=gradient,
+    A=bounds,
+    l=np.r_[np.zeros(nf + na), np.full(2 * na, -np.inf)],
+    u=np.r_[np.full(nf, 2.0), np.full(na, np.inf), 1 - t, t - lower],
+    eps_abs=0.0002,
+    eps_rel=0.0002,
+    max_iter=4000,
+    verbose=False,
+  )
+  solution = solver.solve(raise_error=False)
+  if solution.info.status_val not in (1, 2):
+    raise RuntimeError("Contact-force fit: " + solution.info.status)
+  residual = F @ solution.x[:nf] + r
+  slack = solution.x[nf:]
+  return float((residual @ residual + 10 * slack @ slack) / len(q))
+
+
+def refine(planner, nominal, phase, stances, begin, end):
+  """Sequential convex whole-body corrections with exact leg IK after each step."""
+  ik = planner.ik
+  q = nominal[begin : end + 1].copy()
+  feet, rot, _ = geometry(ik, q)
+  n = len(q)
+  dim = n * 6
+  D2 = sparse.kron(
+    sparse.diags(
+      [np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)], [0, 1, 2], shape=(n - 2, n)
+    ),
+    sparse.eye(6),
+  )
+  history = []
+  best = q.copy()
+  best_cost = realized_cost(ik, q, phase[begin : end + 1], stances)
+  for _ in range(4):
+    A, r, E, t, lower, waist, maps = linearized_balance(
+      ik, q, phase[begin : end + 1], stances
+    )
+    nf = A.shape[1] - dim
+    H = A.T @ A + sparse.block_diag(
+      (0.00015 * sparse.eye(dim) + 0.012 * D2.T @ D2, 0.000015 * sparse.eye(nf))
+    )
+    prev = (
+      np.c_[
+        q[:, :3] - nominal[begin : end + 1, :3],
+        q[:, ik.model.jnt_qposadr[waist]]
+        - nominal[begin : end + 1, ik.model.jnt_qposadr[waist]],
+      ]
+      * 100
+    )
+    grad = A.T @ r + np.r_[0.00015 * prev.ravel(), np.zeros(nf)]
+    bound = np.full((n, 6), 1.8)
+    bound[:2] = bound[-2:] = 0
+    # Enforce actuator bounds with explicit, strongly penalized nonnegative
+    # slack, so a locally infeasible initial clip still produces a refinement.
+    na = E.shape[0]
+    identity = sparse.eye(na)
+    # Near extension a cm of pelvis motion can drive a knee into its stop.
+    # Apply joint bounds to the tangent update before nonlinear IK.
+    leg_map = sparse.block_diag(maps[:, ik.daddr.ravel(), :])
+    leg_pos = q[:, ik.qaddr.ravel()]
+    joint_low = (ik.limits[..., 0].ravel() - leg_pos).ravel()
+    joint_high = (ik.limits[..., 1].ravel() - leg_pos).ravel()
+    constraint = sparse.vstack(
+      [
+        sparse.eye(dim + nf + na),
+        sparse.hstack((E, -identity)),
+        sparse.hstack((-E, -identity)),
+        sparse.hstack((leg_map, sparse.csr_matrix((leg_map.shape[0], nf + na)))),
+      ],
+      format="csc",
+    )
+    high = np.r_[
+      bound.ravel(),
+      np.full(nf, 2.0),
+      np.full(na, np.inf),
+      1 - t,
+      t - lower,
+      np.maximum(0, joint_high),
+    ]
+    low = np.r_[
+      -bound.ravel(),
+      np.zeros(nf + na),
+      np.full(2 * na, -np.inf),
+      np.minimum(0, joint_low),
+    ]
+    solver = osqp.OSQP()
+    solver.setup(
+      P=sparse.triu(sparse.block_diag((H, 10 * identity)), format="csc"),
+      q=np.r_[grad, np.zeros(na)],
+      A=constraint,
+      l=low,
+      u=high,
+      verbose=False,
+      eps_abs=0.0002,
+      eps_rel=0.0002,
+      max_iter=4000,
+      polishing=False,
+    )
+    result = solver.solve(raise_error=False)
+    if result.info.status_val not in (1, 2):
+      raise RuntimeError("Whole-body optimization: " + result.info.status)
+    x = result.x[:dim].reshape(n, 6) * 0.01
+    improved = False
+    joints = ik.model.jnt_qposadr[waist]
+    for scale in (1.0, 0.5, 0.25, 0.125, 0.0625):
+      candidate = q.copy()
+      for i in range(2, n - 2):
+        pose = candidate[i]
+        pose[:3] += scale * x[i, :3]
+        pose[joints] = np.clip(
+          pose[joints] + scale * x[i, 3:], *ik.model.jnt_range[waist].T
+        )
+        pose[ik.qaddr.ravel()] = np.clip(
+          pose[ik.qaddr.ravel()] + scale * maps[i, ik.daddr.ravel()] @ (x[i] * 100),
+          ik.limits[..., 0].ravel(),
+          ik.limits[..., 1].ravel(),
+        )
+        for side in (0, 1):
+          planner.solve_leg(pose, side, feet[i, side], rot[i, side])
+        ik.data.qpos[:] = pose
+        mujoco.mj_kinematics(ik.model, ik.data)
+        if np.linalg.norm(ik.data.xpos[ik.ankles] - feet[i], axis=1).max() > 0.0006:
+          candidate[i] = q[i]
+      cost = realized_cost(ik, candidate, phase[begin : end + 1], stances)
+      if cost < best_cost:
+        best_cost, best = cost, candidate
+        q = best
+        improved = True
+        break
+    history.append(
+      dict(
+        realized_cost=cost,
+        selection_cost=best_cost,
+        base_rms=float(np.sqrt(np.mean((A @ result.x[: dim + nf] + r) ** 2))),
+        torque_slack=float(np.max(result.x[-na:])),
+      )
+    )
+    if not improved:
+      break
+  out = nominal.copy()
+  out[begin : end + 1] = best
+  return out, history
