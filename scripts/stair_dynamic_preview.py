@@ -408,6 +408,29 @@ class DynamicStairPreview(StudentStairPreview):
       self.solve_leg(joined[i], stance, target, rot)
     return joined
 
+  def accept_splice(self, poses, phases, log):
+    if not super().accept_splice(poses, phases, log):
+      return False
+    # IK can saturate when a measured touchdown is far from the old
+    # forecast. Even a collision-free splice may then drag the planted foot.
+    xyz = []
+    for q in poses:
+      self.ik.data.qpos[:] = q
+      mujoco.mj_kinematics(self.ik.model, self.ik.data)
+      xyz.append(self.ik.data.xpos[self.ik.ankles].copy())
+    xyz = np.stack(xyz)
+    start = 0
+    peak = 0.0
+    for event in self.stair_events[self.leg_index :]:
+      stop = int(np.argmin(abs(phases - event[0])))
+      support = 1 - event[1]
+      displacement = xyz[start : stop + 1, support] - xyz[start, support]
+      peak = max(peak, float(np.linalg.norm(displacement, axis=-1).max()))
+      start = stop
+    peak = max(peak, float(np.linalg.norm(xyz[start:] - xyz[start], axis=-1).max()))
+    log["splice_stance_drift_m"] = peak
+    return peak <= 0.005
+
   def make_sequence(self, events, goals, forward, lift=0.0):
     start = perf_counter()
     poses, phase = super().make_sequence(events, goals, forward, lift)

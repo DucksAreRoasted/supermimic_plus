@@ -71,3 +71,28 @@ def test_observed_floor_under_swing_foot_selects_single_support(monkeypatch):
     support_schedule(planner, poses, np.arange(3), [(2, 1)], [[0.4, 0, 0.08]]),
     [-1, -1, -1],
   )
+
+
+def test_collision_free_splice_rejects_planted_ankle_slip(monkeypatch):
+  from types import SimpleNamespace
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stair_dynamic_preview import DynamicStairPreview
+
+  planner = object.__new__(DynamicStairPreview)
+  m = mujoco.MjModel.from_xml_string(
+    '<mujoco><worldbody><body><freejoint/><geom size=".1"/>'
+    '<body name="left"/><body name="right"/></body></worldbody></mujoco>'
+  )
+  planner.ik = SimpleNamespace(
+    model=m, data=mujoco.MjData(m), ankles=[m.body("left").id, m.body("right").id]
+  )
+  planner.stair_events = [(3, 1)]
+  planner.leg_index = 0
+  planner.splice_clearance = lambda q: 0.0
+  poses = np.tile(m.qpos0, (6, 1))
+  assert planner.accept_splice(poses, np.arange(6), {})
+  poses[2:, 0] += 0.08
+  log = {}
+  assert not planner.accept_splice(poses, np.arange(6), log)
+  np.testing.assert_allclose(log["splice_stance_drift_m"], 0.08)

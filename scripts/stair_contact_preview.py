@@ -378,6 +378,11 @@ class StairContactPreview(StairReference):
       return None
     return float(np.min(soles[..., 2] - height, where=known, initial=np.inf))
 
+  def accept_splice(self, poses, phases, log):
+    clearance = self.splice_clearance(poses)
+    log["splice_clearance_m"] = clearance
+    return clearance is not None and clearance >= -0.001
+
   def replan(self):
     log = dict(step=self.step, phase=float(self.clock), events=[])
     if self.sequence is None:
@@ -424,9 +429,7 @@ class StairContactPreview(StairReference):
             self.forward,
             lift,
           )
-          clearance = self.splice_clearance(candidate)
-          log["splice_clearance_m"] = clearance
-          if clearance is not None and clearance >= -0.001:
+          if self.accept_splice(candidate, phases, log):
             self.sequence, self.sequence_phases = candidate, phases
             self.started = self.step
             self.generated.append(
