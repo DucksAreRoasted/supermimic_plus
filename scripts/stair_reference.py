@@ -4,6 +4,7 @@ import mujoco
 import numpy as np
 import torch
 from eval_g1_rolling_reference import PhaseLockedReference
+from gap_footholds import gap_pair
 from scipy.ndimage import gaussian_filter1d
 from scipy.spatial.transform import Rotation
 from train_g1_online_terrain_ppo import contact_config
@@ -96,6 +97,8 @@ class StairReference(StairTrial):
         self.events.append((land, f, off, end))
     self.events.sort()
     self.edits = {}
+    self.gap_events = {}
+    self.bank_level = None
     self.clock = 0.0
     self.time_window = np.arange(self.horizon + 1, dtype=float)
     self.dt = sim.step_dt
@@ -196,6 +199,20 @@ class StairReference(StairTrial):
       greedy, _ = select_edits(*args, 1)
       pair, has_pair = select_edits(*args, 2)
       selected = greedy if self.lookahead == 1 else pair
+      gap = (
+        gap_pair(self, pending, previous, support)
+        if getattr(self, "plan_gaps", False)
+        else None
+      )
+      if gap is not None:
+        selected, log["gap_action"] = gap
+        if len(selected) == 1 and log["gap_action"] == "approach":
+          self.edits.pop(pending[1][0], None)
+          stop_at = max(now, float(pending[1][2] - 1))
+        if not selected:
+          for e in pending:
+            self.edits.pop(e[0], None)
+          stop_at = max(now, float(pending[0][2] - 1))
       log.update(
         available=[len(x) for x in options],
         pair_feasible=has_pair,
@@ -289,6 +306,17 @@ class StairReference(StairTrial):
     root = gaussian_filter1d(
       (shifts * weights[..., None]).sum(1) / weights.sum(1)[:, None], 2, axis=0
     )
+    for land, f, off, end in self.events:
+      if land not in self.gap_events or land not in self.edits:
+        continue
+      # Distribute the longer stride through the pelvis across both swings. A
+      # support-weighted root would surge forward only at the instant of loading.
+      approach = next((e for e in reversed(self.events) if e[0] < land), None)
+      begin = approach[2] if approach else off
+      mask = (t >= begin) & (t < end)
+      root[mask, :2] = shifts[mask, :, :2].mean(1)
+      u = np.clip((t - off) / (land - off), 0, 1)
+      shifts[:, f, 2] += 0.080 * np.sin(np.pi * u) ** 2
     poses[:, :3] += root
     residual = shifts - root[:, None, :]
     # Retain the measured stance anchor while rolling across a support interval.
@@ -339,6 +367,17 @@ class StairReference(StairTrial):
       blend = smooth(np.linspace(0, 1, k))[:, None]
       poses[:k] = self.last[k : 2 * k] * (1 - blend) + poses[:k] * blend
       poses[:k, 3:7] /= np.linalg.norm(poses[:k, 3:7], axis=1, keepdims=True)
+    if (
+      self.last is not None
+      and log.get("gap_action") is not None
+      and not selected
+      and now >= pending[0][2]
+    ):
+      # Losing the far patch in swing must not retract the leg to the raw
+      # (unsafe) target. Hold the next pose from the last issued window until
+      # a newly observed whole-foot landing can be planned.
+      poses[:] = self.last[self.period]
+      self.time_window[:] = now
     self.last = poses
     # Save the IK-realized landing as well as the planner's intended center.
     for event in log["events"]:

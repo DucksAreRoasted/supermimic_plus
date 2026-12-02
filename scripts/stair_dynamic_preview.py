@@ -335,6 +335,8 @@ def balance_posture(planner, poses, support):
 
 
 class DynamicStairPreview(StudentStairPreview):
+  plan_gaps = True
+
   def contacts_ahead(self):
     result = super().contacts_ahead()
     if result is None or self.last is None:
