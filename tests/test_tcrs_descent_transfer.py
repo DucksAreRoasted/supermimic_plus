@@ -34,3 +34,26 @@ def test_required_load_share_is_constrained_in_same_force_solution(monkeypatch):
   assert not feasible(matrix, rhs, mat, cap, np.array([True, False]))
   assert longest(np.array([True, True, False, True])) == 2
   assert longest(np.array([], dtype=bool)) == 0
+
+
+def test_handoff_targets_real_wall_time_and_phase_boundary_forces(monkeypatch):
+  from types import SimpleNamespace
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from tcrs_descent_refinement import handoff_rows
+
+  # New foot lands at tick 2 and old foot releases at tick 4. The source
+  # clock runs unevenly but the desired share is one half at wall tick 3.
+  phase = np.array([0.0, 1.0, 2.0, 2.4, 4.0, 5.0])
+  old = SimpleNamespace(begin=0, end=4, foot=0)
+  new = SimpleNamespace(begin=2, end=6, foot=1)
+  sides = [np.array(s) for s in ([0], [0, 1], [0, 1], [1])]
+  matrix = handoff_rows(phase, [old, new], sides)
+  expected = np.array([1.0, 1.0, 0.0, 0.5, 0.5, 1.0])
+  residual = matrix @ expected
+  np.testing.assert_allclose(residual[:4], 0)
+  np.testing.assert_allclose(
+    residual[4:].reshape(-1, 2), [[0, 0], [-0.125, 0.125], [-0.125, 0.125]]
+  )
+  jump = matrix @ np.array([1.0, 0.0, 1.0, 0.0, 1.0, 1.0])
+  assert np.linalg.norm(jump) > np.linalg.norm(residual)

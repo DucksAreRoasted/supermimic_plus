@@ -50,7 +50,7 @@ def feasible(G, rhs, A, b, share=None):
   return sol.success
 
 
-def audit(ik, q, phase):
+def audit(ik, q, phase, inspect_frame=None):
   """Screen FK material points from scratch, independent of the planned stances."""
   m, d = ik.model, ik.data
   terrain = {m.geom(n).id for n in ("terrain", "walking_surface", "stair_top")}
@@ -71,7 +71,7 @@ def audit(ik, q, phase):
       ),
       default=0.0,
     )
-    columns, sides, surfaces = [], [], []
+    columns, sides, surfaces, sites_used = [], [], [], []
     points = ik.sole_points()
     for side, ankle in enumerate(ik.ankles):
       for gi, sites in enumerate(points[side]):
@@ -85,6 +85,8 @@ def audit(ik, q, phase):
           mu = min(m.geom_friction[ik.geom[side, gi], 0], m.geom_friction[gid, 0])
           rays = np.array([[mu, 0, 1], [-mu, 0, 1], [0, mu, 1], [0, -mu, 1]])
           columns.append(jac[:3].T @ rays.T)
+          if inspect_frame is not None:
+            sites_used.append(p.copy())
           sides.extend([side] * 4)
           surfaces.extend([gid] * 4)
     state = "penetration" if pen > 0.005 else "no_contact"
@@ -116,6 +118,8 @@ def audit(ik, q, phase):
           b,
           (np.array(sides) == 1) & (np.array(surfaces) == m.geom("stair_top").id),
         )
+      if inspect_frame is not None and 40 <= phase[i] < 94:
+        inspect_frame(i, G, rhs, np.asarray(sides), np.asarray(sites_used), state)
     rows.append(
       dict(
         frame=i,
@@ -197,6 +201,11 @@ def main():
     "--source", type=Path, default=Path("outputs/terrain-teachers/raw.npy")
   )
   parser.add_argument("--output", type=Path, required=True)
+  parser.add_argument(
+    "--handoff",
+    action="store_true",
+    help="Couple vertical foot loads across the support exchange",
+  )
   args = parser.parse_args()
   args.output.mkdir(exist_ok=True, parents=True)
   model_path = args.case / "scene.mjb"
@@ -219,6 +228,7 @@ def main():
       str(f): hashlib.sha256(f.read_bytes()).hexdigest()
       for f in (args.source, model_path, q_path)
     },
+    handoff=args.handoff,
     optimizer=[],
     arms={},
   )
@@ -246,7 +256,9 @@ def main():
   same_clock = None
   for td, off in [(0, 0), (-1, 1), (-2, 2), (0, 2), (-2, 0), (1, 1)]:
     warped, times = warp(fit, knots, [0, 0, 0, td, off, 0, 0, 0, 0])
-    edited, history = refine(planner, warped, times, stances, 34, 128)
+    edited, history = refine(
+      planner, warped, times, stances, 34, 128, handoff=args.handoff
+    )
     if (td, off) == (0, 0):
       same_clock = edited
     score = history[-1]["selection_cost"]

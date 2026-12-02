@@ -158,7 +158,40 @@ def warp(poses, knots, delays):
   return out, phase
 
 
-def linearized_balance(ik, poses, phase, stances):
+def handoff_rows(phase, stances, owners):
+  """Soft pressure-share and per-foot force slew targets, in body-weight units.
+
+  Each contact generator has unit normal component. Single-support feet and
+  swing feet are represented in the force-difference rows even at transitions.
+  """
+  loads = sparse.block_diag(
+    [np.stack([side == 0, side == 1]).astype(float) for side in owners], format="csr"
+  )
+  ratio = np.zeros((len(owners), 2))
+  wall = np.arange(len(phase))
+  for i, t in enumerate(phase[1:-1]):
+    active = sorted((s for s in stances if s.begin <= t < s.end), key=lambda s: s.begin)
+    if len(active) != 2:
+      continue
+    old, new = active
+    on, off = np.interp([new.begin, old.end], phase, wall)
+    u = np.clip((i + 1 - on) / (off - on), 0, 1)
+    share = u * u * (3 - 2 * u)
+    ratio[i, new.foot] = 1 - share
+    ratio[i, old.foot] = -share
+  target = sparse.block_diag(ratio[:, None, :], format="csr") @ loads
+  diff = sparse.diags(
+    [-np.ones(len(owners) - 1), np.ones(len(owners) - 1)],
+    [0, 1],
+    shape=(len(owners) - 1, len(owners)),
+  )
+  slew = sparse.kron(diff, sparse.eye(2)) @ loads
+  return sparse.vstack((0.5 * target, 0.25 * slew), format="csr")
+
+
+def linearized_balance(
+  ik, poses, phase, stances, handoff=False, *, collect_loads=False
+):
   """Linearize full floating-base inverse dynamics along foot-preserving pose edits.
 
   Free coordinates (in cm / centiradians) translate the pelvis or rotate the
@@ -177,6 +210,7 @@ def linearized_balance(ik, poses, phase, stances):
   mass = np.empty((m.nv, m.nv))
   jac = np.empty((6, m.nv))
   maps, inertia, forces, required = [], [], [], []
+  owners = []
   for i, pose in enumerate(poses):
     d.qpos[:] = pose
     d.qvel[:] = (speed[max(0, i - 1)] + speed[min(i, len(speed) - 1)]) / 2
@@ -195,7 +229,7 @@ def linearized_balance(ik, poses, phase, stances):
       continue
     rhs = mass @ ((speed[i] - speed[i - 1]) / DT) + d.qfrc_bias - d.qfrc_passive
     required.append(rhs)
-    cols = []
+    cols, sides = [], []
     pts = ik.sole_points().reshape(2, -1, 3)
     for s in stances:
       if not s.begin <= phase[i] < s.end:
@@ -215,6 +249,10 @@ def linearized_balance(ik, poses, phase, stances):
       for site in 0.85 * sole[ids] + 0.15 * sole[ids].mean(0):
         mujoco.mj_jac(m, d, jac[:3], jac[3:], site, int(ik.ankles[s.foot]))
         cols.append(jac[:3].T @ rays.T * weight)
+        if handoff or collect_loads:
+          sides.extend([s.foot] * len(rays))
+    if handoff or collect_loads:
+      owners.append(np.array(sides, dtype=int))
     forces.append(np.column_stack(cols) if cols else np.zeros((m.nv, 0)))
   n = len(poses)
   dd = sparse.diags(
@@ -233,22 +271,33 @@ def linearized_balance(ik, poses, phase, stances):
   rhs = np.asarray(required).ravel()
   normal = np.tile([weight] * 3 + [weight * 0.2] * 3, n - 2)
   base_map = sparse.diags(1 / normal) @ G[base]
+  residual = rhs[base] / normal
+  if handoff:
+    coupling = handoff_rows(phase, stances, owners)
+    extra = sparse.hstack(
+      (sparse.csr_matrix((coupling.shape[0], A.shape[1])), coupling)
+    )
+    base_map = sparse.vstack((base_map, extra), format="csr")
+    residual = np.r_[residual, np.zeros(coupling.shape[0])]
   torques = np.tile(m.actuator_forcerange[:, 1], n - 2)
   effort = sparse.diags(1 / torques) @ G[act]
   return (
     base_map,
-    rhs[base] / normal,
+    residual,
     effort,
     rhs[act] / torques,
     np.tile(m.actuator_forcerange[:, 0], n - 2) / torques,
     waist,
     np.asarray(maps),
+    owners,
   )
 
 
-def realized_cost(ik, q, phase, stances):
+def realized_cost(ik, q, phase, stances, handoff=False, *, return_profile=False):
   """Refit forces to the nonlinear, IK-realized poses before scoring a time law."""
-  A, r, E, t, lower, _, _ = linearized_balance(ik, q, phase, stances)
+  A, r, E, t, lower, _, _, owners = linearized_balance(
+    ik, q, phase, stances, handoff, collect_loads=return_profile
+  )
   F = A[:, len(q) * 6 :].tocsc()
   T = E[:, len(q) * 6 :]
   nf, na = F.shape[1], len(t)
@@ -274,12 +323,24 @@ def realized_cost(ik, q, phase, stances):
   solution = solver.solve(raise_error=False)
   if solution.info.status_val not in (1, 2):
     raise RuntimeError("Contact-force fit: " + solution.info.status)
+  if return_profile:
+    m = ik.model
+    weight = -m.body_subtreemass[m.body("robot/pelvis").id] * m.opt.gravity[2]
+    segments = np.split(solution.x[:nf], np.cumsum([len(o) for o in owners[:-1]]))
+    loads = np.array(
+      [
+        [force[owner == s].sum() * weight for s in (0, 1)]
+        for owner, force in zip(owners, segments, strict=True)
+      ]
+    )
+    torque = (T @ solution.x[:nf] + t).reshape(-1, m.nu) * m.actuator_forcerange[:, 1]
+    return loads, torque
   residual = F @ solution.x[:nf] + r
   slack = solution.x[nf:]
   return float((residual @ residual + 10 * slack @ slack) / len(q))
 
 
-def refine(planner, nominal, phase, stances, begin, end):
+def refine(planner, nominal, phase, stances, begin, end, *, handoff=False):
   """Sequential convex whole-body corrections with exact leg IK after each step."""
   ik = planner.ik
   q = nominal[begin : end + 1].copy()
@@ -294,10 +355,10 @@ def refine(planner, nominal, phase, stances, begin, end):
   )
   history = []
   best = q.copy()
-  best_cost = realized_cost(ik, q, phase[begin : end + 1], stances)
+  best_cost = realized_cost(ik, q, phase[begin : end + 1], stances, handoff)
   for _ in range(4):
-    A, r, E, t, lower, waist, maps = linearized_balance(
-      ik, q, phase[begin : end + 1], stances
+    A, r, E, t, lower, waist, maps, _ = linearized_balance(
+      ik, q, phase[begin : end + 1], stances, handoff
     )
     nf = A.shape[1] - dim
     H = A.T @ A + sparse.block_diag(
@@ -385,7 +446,7 @@ def refine(planner, nominal, phase, stances, begin, end):
         mujoco.mj_kinematics(ik.model, ik.data)
         if np.linalg.norm(ik.data.xpos[ik.ankles] - feet[i], axis=1).max() > 0.0006:
           candidate[i] = q[i]
-      cost = realized_cost(ik, candidate, phase[begin : end + 1], stances)
+      cost = realized_cost(ik, candidate, phase[begin : end + 1], stances, handoff)
       if cost < best_cost:
         best_cost, best = cost, candidate
         q = best
@@ -395,7 +456,9 @@ def refine(planner, nominal, phase, stances, begin, end):
       dict(
         realized_cost=cost,
         selection_cost=best_cost,
-        base_rms=float(np.sqrt(np.mean((A @ result.x[: dim + nf] + r) ** 2))),
+        base_rms=float(
+          np.sqrt(np.mean((A @ result.x[: dim + nf] + r)[: 6 * (n - 2)] ** 2))
+        ),
         torque_slack=float(np.max(result.x[-na:])),
       )
     )
