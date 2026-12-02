@@ -1,0 +1,15 @@
+suite,case,arm,strict,stable,direct_two,first_tick,first_other_level,first_other_tick,steps,issued_stair_mm,first_plan_support_drift_mm,geometry_pass,accepted_replans,attempts,max_seam_velocity,generation_ms,audit_start_tick,handoff_tick,issued_native_N,issued_native_cop,issued_native_torque,issued_native_neg,issued_7frame_N,issued_7frame_cop,issued_7frame_torque,issued_7frame_neg,plan_native_N,plan_native_cop,plan_native_torque,plan_native_neg,plan_7frame_N,plan_7frame_cop,plan_7frame_torque,plan_7frame_neg,second_wall_tick,second_wall_mm
+paired-fork,right-+8,student-preview,0,0,0,66,1,110,205,0.0,0.5,1,1,0,,[],40,40,107,32,29,6,107,25,22,5,91,21,15,0,91,9,2,0,90,23.69
+paired-fork,right-+8,dynamics-preview,0,0,0,73,1,128,205,0.0,3.8,1,0,2,0.0,"[447.21, 282.62]",40,52,110,38,13,1,110,38,12,0,105,33,11,1,105,33,10,0,109,7.35
+paired-six,right--8,student-preview,0,0,0,64,1,104,205,0.0,0.4,1,0,0,,[],40,40,81,18,11,0,81,6,4,0,81,18,11,0,81,5,4,0,81,19.31
+paired-six,right--8,dynamics-preview,0,0,0,70,1,127,205,0.0,29.2,0,0,2,0.0,"[443.87, 279.74]",40,52,101,41,6,0,101,36,2,0,96,36,6,0,96,31,1,0,104,18.0
+paired-six,right-+0,student-preview,0,0,0,65,1,110,205,0.0,0.5,1,1,0,,[],40,40,92,35,18,2,92,24,7,0,91,25,17,3,91,11,4,0,88,22.61
+paired-six,right-+0,dynamics-preview,0,0,0,69,1,112,205,0.0,31.099999999999998,0,0,2,0.0,"[502.67, 307.44]",40,52,102,44,8,0,102,36,3,0,97,39,8,0,97,31,3,0,,0.0
+paired-six,right-+8,student-preview,0,0,0,66,1,110,205,0.0,0.5,1,0,0,,[],40,40,91,21,15,0,91,10,2,0,91,21,15,0,91,9,2,0,90,23.68
+paired-six,right-+8,dynamics-preview,0,0,0,76,1,131,183,0.0,3.9,1,0,2,0.0,"[409.22, 281.62]",40,52,110,18,14,0,110,18,13,0,105,13,12,0,105,13,11,0,110,7.27
+paired-six,left--8,student-preview,0,0,0,73,1,105,205,0.0,0.6,1,0,0,,[],44,44,68,18,13,0,68,8,3,0,68,18,13,0,68,8,3,0,100,8.02
+paired-six,left--8,dynamics-preview,0,0,0,79,1,149,205,0.0,3.0,1,0,1,0.0,[466.19],44,52,102,36,11,0,102,24,12,0,96,32,9,0,96,19,10,0,,0.0
+paired-six,left-+0,student-preview,0,0,0,68,1,103,153,0.0,0.6,1,0,0,,[],40,40,60,25,18,4,60,19,8,0,60,25,18,4,60,19,8,0,,0.0
+paired-six,left-+0,dynamics-preview,0,0,0,74,1,146,205,0.0,2.9,1,0,1,0.0,[463.24],40,48,102,34,17,0,102,29,15,0,96,30,13,0,96,24,11,0,,0.0
+paired-six,left-+8,student-preview,0,0,0,68,1,96,205,0.0,0.4,1,0,0,,[],40,40,59,12,10,1,59,9,4,0,59,12,10,1,59,9,4,0,96,8.62
+paired-six,left-+8,dynamics-preview,0,0,0,75,1,103,205,0.0,2.2,1,0,1,0.0,[474.73],40,48,102,40,15,0,102,35,15,0,96,35,12,0,96,31,12,0,,0.0
