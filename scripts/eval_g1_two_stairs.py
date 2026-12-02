@@ -20,6 +20,7 @@ from stair_centroidal_preview import (
   wrench_report,
 )
 from stair_contact_preview import StairContactPreview
+from stair_dynamic_preview import DynamicStairPreview
 from stair_reference import StairReference, StairTrial
 from stair_reference_audit import landing_audit
 from stair_student_preview import StudentStairPreview
@@ -37,7 +38,8 @@ REFERENCE_PROBES = [(0.0, 0.0, 0.0, 0.0), *product((-0.75, 0.75), repeat=4)]
 
 CASES = {"right": (4651, 4717, 1), "left": (10925, 10996, 0)}
 ARMS = ("raw", "fixed", "one", "two")
-LEARNED_ARMS = ("learned-preview", "centroidal-preview", "student-preview")
+STUDENT_ARMS = ("student-preview", "dynamics-preview")
+LEARNED_ARMS = ("learned-preview", "centroidal-preview", *STUDENT_ARMS)
 
 
 class OracleStairReference(StairReference):
@@ -292,7 +294,7 @@ def main():
       raise ValueError("Reference weights require their original frozen Actor")
     policy = StairReferenceResidual().eval()
     policy.load_state_dict(bundle["state_dict"])
-  if "student-preview" in args.arms:
+  if any(arm in STUDENT_ARMS for arm in args.arms):
     if args.student_weights is None:
       parser.error("student-preview requires --student-weights")
     bundle = torch.load(args.student_weights, weights_only=True, map_location="cpu")
@@ -363,11 +365,12 @@ def main():
           planner = {
             "centroidal-preview": CentroidalStairPreview,
             "student-preview": StudentStairPreview,
+            "dynamics-preview": DynamicStairPreview,
           }.get(arm, StairContactPreview)
           trial = planner(path, True)
           if arm in LEARNED_ARMS:
             trial.policy = policy
-            if arm == "student-preview":
+            if arm in STUDENT_ARMS:
               trial.student = student
           elif arm.startswith("probe-"):
             trial.intervention = REFERENCE_PROBES[int(arm.split("-")[1])]
@@ -401,6 +404,8 @@ def main():
           decision_fork=fork,
         )
         result = score(trial, course, row)
+        if isinstance(trial, DynamicStairPreview):
+          result["dynamic_reports"] = getattr(trial, "dynamic_reports", [])
         if isinstance(trial, RecoveringStairReference):
           result["recovery"] = recovery_score(trial, course, foot, result)
         if isinstance(trial, StairContactPreview):
@@ -464,7 +469,7 @@ def main():
           if arm in LEARNED_ARMS
           else None,
           student_weights_sha256=digest(args.student_weights)
-          if arm == "student-preview"
+          if arm in STUDENT_ARMS
           else None,
           recovery_from=args.recovery_from,
           plans=trial.plans,
