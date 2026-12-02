@@ -406,6 +406,7 @@ def main():
         result = score(trial, course, row)
         if isinstance(trial, DynamicStairPreview):
           result["dynamic_reports"] = getattr(trial, "dynamic_reports", [])
+          result["approach_wait"] = getattr(trial, "approach_wait", [])
         if isinstance(trial, RecoveringStairReference):
           result["recovery"] = recovery_score(trial, course, foot, result)
         if isinstance(trial, StairContactPreview):

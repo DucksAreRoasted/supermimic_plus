@@ -35,10 +35,11 @@ def test_timing_relaxes_only_conflicting_limits_and_preserves_phase(monkeypatch)
   poses[:, 0] = np.arange(len(poses))
   matrix = sparse.csr_matrix(([1.0], ([0], [10])), shape=(1, len(poses) - 1))
   monkeypatch.setattr(dyn, "effort_rows", lambda *args: (matrix, np.array([0.36]), 1))
-  out, phase, stats = dyn.retime(None, poses, poses[:, 0], [], [], 0.02)
+  out, phase, stats = dyn.retime(None, poses, poses[:, 0], [(11, 1)], [], 0.02)
   assert len(out) > len(poses)
   assert stats["optimized_excess"] < 1e-8
   np.testing.assert_array_equal(out[:2], poses[:2])
   np.testing.assert_allclose(out[-1], poses[-1])
   np.testing.assert_allclose(phase, out[:, 0])
   assert np.all(np.diff(phase) > 0)
+  assert 11 in phase

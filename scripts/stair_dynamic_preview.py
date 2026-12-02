@@ -151,7 +151,21 @@ def retime(ik, poses, phase, events, goals, dt):
   )
   # b lives at interval midpoints. Integrate wall time in source-frame units.
   wall = np.r_[0, np.cumsum(1 / np.sqrt(b))]
-  at = np.interp(np.arange(int(np.ceil(wall[-1])) + 1), wall, np.arange(n + 1))
+  # Put each planned landing exactly on a controller tick. Interpolation
+  # across a touchdown can otherwise report a moving stance foot or relaunch
+  # that foot before its last target sample is ever issued.
+  knots = np.unique(np.r_[1, [np.searchsorted(phase, e[0]) for e in events], n])
+  for first, last in zip(knots[:-1], knots[1:], strict=True):
+    u = (wall[first : last + 1] - wall[first]) / (wall[last] - wall[first])
+    a, z = wall[first], wall[last]
+    offset_first = np.rint(a) - a
+    offset_last = np.rint(z) - z
+    weight = u**3 * (10 - 15 * u + 6 * u * u)
+    correction = offset_first + weight * (offset_last - offset_first)
+    # Keep the unrounded timing of shared endpoints for the next interval.
+    wall[first:last] += correction[:-1]
+  wall[-1] = np.rint(wall[-1])
+  at = np.interp(np.arange(int(wall[-1]) + 1), wall, np.arange(n + 1))
   left = np.minimum(at.astype(int), n - 1)
   out = poses[left] + (at - left)[:, None] * (poses[left + 1] - poses[left])
   out[:, 3:7] = Slerp(
@@ -162,6 +176,40 @@ def retime(ik, poses, phase, events, goals, dt):
 
 
 class DynamicStairPreview(StudentStairPreview):
+  def contacts_ahead(self):
+    result = super().contacts_ahead()
+    if result is None or self.last is None:
+      return result
+    events = result[0]
+    stance = 1 - events[0][1]
+    ik = self.ik
+
+    def support(q):
+      ik.data.qpos[:] = q
+      mujoco.mj_kinematics(ik.model, ik.data)
+      return ik.data.xpos[ik.ankles[stance]].copy(), ik.sole_points()[
+        stance, ..., 2
+      ].min()
+
+    now, frame_height = support(self.last[self.period])
+    following, _ = support(self.last[self.period + 1])
+    q = self.sim.sim.data.qpos[0].cpu().numpy().astype(float)
+    q[:3] -= self.origin
+    _, measured_height = support(q)
+    if not hasattr(self, "approach_wait"):
+      self.approach_wait = []
+    height_gap = abs(frame_height - measured_height)
+    travel = np.linalg.norm(following - now)
+    # Give the current gait up to three updates to finish seating the stance
+    # foot. Re-query the observed map and the contact sequence at every update.
+    waited = self.step - self.approach_wait[0]["tick"] if self.approach_wait else 0
+    if waited < 3 * self.period and (height_gap > 0.003 or travel > 0.0015):
+      self.approach_wait.append(
+        dict(tick=self.step, sole_gap_m=float(height_gap), ankle_travel_m=float(travel))
+      )
+      return None
+    return result
+
   def join_contact(self, poses, phase, events):
     """Seat the forecast stance foot without sliding it to the measured ankle."""
     ik = self.ik
