@@ -203,7 +203,7 @@ def demonstrated_descent(p, stats):
       continue
     edit = np.zeros((2, 10))
     prev, nominal_prev = tick, now
-    for k, (frame, (land, side, off, _)) in enumerate(
+    for k, (frame, (land, side, _off, _)) in enumerate(
       zip(physical, events, strict=True)
     ):
       edit[k, :2] = (ankles[frame, side, :2] - p.xyz[land, side, :2]) @ axes
