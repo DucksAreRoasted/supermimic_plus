@@ -93,7 +93,7 @@ def release_position(nominal, offset, initial_velocity, duration, elapsed):
 
 
 def contact_fit(planner, nominal, stances, begin, end):
-  """Fit the two soles over an inclusive window, blending back to TCRS at its ends."""
+  """Fit soles in the requested window with an eight-frame pelvis splice on either side."""
   ik = planner.ik
   ankles, rotations, _ = geometry(ik, nominal)
   nominal_ankles = ankles.copy()
@@ -150,6 +150,10 @@ def contact_fit(planner, nominal, stances, begin, end):
 
   # At fixed pelvis height some retargeted legs are already at full extension.
   # Use only vertical kinematic accommodation; both horizontal targets stay fixed.
+  # Start and finish the pelvis splice outside the ankle edit. An immediate
+  # height change on the first modified ankle frame can require negative Fz.
+  begin = max(0, begin - 8)
+  end = min(len(nominal) - 1, end + 8)
   needed = np.zeros(len(nominal))
   for t in range(begin + 1, end):
     for drop in np.arange(0, 0.151, 0.005):
@@ -160,11 +164,57 @@ def contact_fit(planner, nominal, stances, begin, end):
     else:
       raise ValueError(f"Foot placement is unreachable at source frame {t}")
   envelope = gaussian_filter1d(maximum_filter1d(needed, size=9), 2)
-  for t in range(begin + 1, end):
-    result[t], err = fit_at(t, max(needed[t], envelope[t]))
-    if err > 0.0007:
-      result[t], _ = fit_at(t, needed[t])
+  window = slice(begin, end + 1)
+  lower = needed[window]
+  upper = np.full(len(lower), 0.15)
+  upper[:2] = upper[-2:] = 0.0
+  if np.any(lower > upper):
+    raise ValueError(
+      "A longer contact-fit window is required for a stationary height splice"
+    )
+  # Couple neighbouring drops through a curvature penalty. If IK rejects a
+  # sample, tighten its bound and resolve the entire curve before emitting it.
+  target = envelope[window]
+  while True:
+    drops = smooth_height_drops(lower, upper, target)
+    rejected = False
+    for offset in range(1, len(drops) - 1):
+      t = begin + offset
+      result[t], err = fit_at(t, drops[offset])
+      if err > 0.0007:
+        gap = drops[offset] - lower[offset]
+        if gap <= 0:
+          raise ValueError(f"Verified pelvis height no longer fits at frame {t}")
+        upper[offset] = lower[offset] + (gap / 2 if gap > 0.0001 else 0)
+        rejected = True
+    if not rejected:
+      break
   return result
+
+
+def smooth_height_drops(lower, upper, target):
+  """Fit the reachable height envelope, penalizing discrete acceleration (50 Hz)."""
+  n = len(lower)
+  eye = sparse.eye(n, format="csc")
+  second = sparse.diags(
+    [np.ones(n - 2), -2 * np.ones(n - 2), np.ones(n - 2)], [0, 1, 2], shape=(n - 2, n)
+  )
+  solver = osqp.OSQP()
+  solver.setup(
+    P=sparse.triu(eye + 16 * second.T @ second, format="csc"),
+    q=-target,
+    A=eye,
+    l=lower,
+    u=upper,
+    eps_abs=1e-8,
+    eps_rel=1e-8,
+    max_iter=20000,
+    verbose=False,
+  )
+  sol = solver.solve(raise_error=False)
+  if sol.info.status_val not in (1, 2):
+    raise RuntimeError("Pelvis height fit: " + sol.info.status)
+  return np.clip(sol.x, lower, upper)
 
 
 def warp(poses, knots, delays):

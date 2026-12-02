@@ -1,0 +1,177 @@
+{
+  "fit_max_ankle_error_mm": 0.5376989904998849,
+  "base_commit": "df11506",
+  "sample_period_s": 0.02,
+  "source_events": [
+    40,
+    66,
+    68,
+    92,
+    94
+  ],
+  "wall_events": [
+    40,
+    71,
+    81,
+    108,
+    110
+  ],
+  "arms": {
+    "previous": {
+      "counts": {
+        "infeasible": 52,
+        "penetration": 1,
+        "pass": 17
+      },
+      "whole_clip_counts": {
+        "penetration": 6,
+        "no_contact": 108,
+        "infeasible": 132,
+        "pass": 18
+      },
+      "landing_xy_error_mm": {
+        "92": 0.0020669715787949845,
+        "66": 0.18801575789816874
+      },
+      "transfer": null,
+      "failed_spans": [
+        [
+          40,
+          67
+        ],
+        [
+          83,
+          93
+        ],
+        [
+          96,
+          109
+        ]
+      ],
+      "right_majority_spans": [
+        [
+          68,
+          82
+        ]
+      ],
+      "duration_s": 5.3,
+      "longest_failed_frames": 28,
+      "f41_n": 22.01539233114063,
+      "fz_n": {
+        "30": -1665.89,
+        "31": 1659.24,
+        "32": 284.5,
+        "107": 437.93,
+        "108": 1601.62,
+        "109": -625.27,
+        "110": 337.23,
+        "113": -529.48,
+        "114": 1261.73,
+        "115": 327.98
+      },
+      "fit_force_over_150_frames": 260,
+      "fit_vector_jump_over_150": [
+        12,
+        30,
+        31,
+        32,
+        39,
+        40,
+        41,
+        71,
+        88,
+        90,
+        105,
+        106,
+        107,
+        108,
+        109,
+        110,
+        113,
+        114,
+        115,
+        132,
+        134,
+        137,
+        138
+      ],
+      "max_foot_jump_n": 981.603538691282,
+      "max_net_jump_n": 3563.958675686327,
+      "max_net_jump_frame": 31,
+      "negative_fz_frames": [
+        30,
+        109,
+        113
+      ]
+    },
+    "final": {
+      "counts": {
+        "infeasible": 57,
+        "penetration": 1,
+        "pass": 12
+      },
+      "whole_clip_counts": {
+        "penetration": 6,
+        "no_contact": 108,
+        "infeasible": 135,
+        "pass": 15
+      },
+      "landing_xy_error_mm": {
+        "92": 0.027324025259153985,
+        "66": 0.03280844856322729
+      },
+      "transfer": null,
+      "failed_spans": [
+        [
+          40,
+          70
+        ],
+        [
+          83,
+          109
+        ]
+      ],
+      "right_majority_spans": [
+        [
+          71,
+          82
+        ]
+      ],
+      "duration_s": 5.3,
+      "longest_failed_frames": 31,
+      "f41_n": 104.78863159310755,
+      "fz_n": {
+        "30": 221.15,
+        "31": 211.96,
+        "32": 244.38,
+        "107": 523.2,
+        "108": 410.8,
+        "109": 314.73,
+        "110": 389.71,
+        "113": 300.07,
+        "114": 349.72,
+        "115": 363.38
+      },
+      "fit_force_over_150_frames": 261,
+      "fit_vector_jump_over_150": [
+        12,
+        34,
+        39,
+        40,
+        41,
+        71,
+        105,
+        107,
+        108,
+        109,
+        132,
+        133,
+        138
+      ],
+      "max_foot_jump_n": 333.4745819197323,
+      "max_net_jump_n": 443.0576345561876,
+      "max_net_jump_frame": 132,
+      "negative_fz_frames": []
+    }
+  }
+}

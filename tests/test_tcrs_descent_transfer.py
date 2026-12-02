@@ -110,3 +110,20 @@ def test_final_pelvis_projection_limits_realized_spike(monkeypatch):
     <= PELVIS_XY_ACCELERATION_BUDGET * DT**2 + 1e-8
   )
   np.testing.assert_array_equal(result[[0, 1, -2, -1]], source[[0, 1, -2, -1]])
+
+
+def test_height_fit_splices_velocity_and_resolves_neighbours(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from tcrs_descent_refinement import smooth_height_drops
+
+  lower = np.zeros(40)
+  upper = np.full(40, 0.15)
+  upper[:2] = upper[-2:] = 0
+  target = np.full(40, 0.06)
+  before = smooth_height_drops(lower, upper, target)
+  # An unreachable frame forces the shared curve to start adjusting beforehand.
+  upper[20] = 0.035
+  after = smooth_height_drops(lower, upper, target)
+  np.testing.assert_array_equal(after[[0, 1, -2, -1]], np.zeros(4))
+  assert after[20] <= 0.035 and after[19] < before[19] - 0.005
+  assert max(abs(np.diff(after[16:25], n=2))) < 0.01
