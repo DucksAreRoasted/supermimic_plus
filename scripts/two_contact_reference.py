@@ -62,6 +62,7 @@ class ContactTrial(DynamicStairPreview):
   def __init__(
     self, clip, arm, network=None, replay=None, prefix=0, *, transfer="anchors"
   ):
+    self.last_contact_check = None
     self.transfer = transfer
     super().__init__(clip, True)
     self.prefix = prefix
@@ -360,12 +361,20 @@ class ContactTrial(DynamicStairPreview):
 
   def install_contact_window(self, poses, phase, *, fit=True, hold=False):
     """Publish fitted poses and inherit the realized foot and pelvis paths."""
+    source_poses = poses.copy() if fit and self.transfer == "checked" else None
+    self.last_contact_check = None
     old = poses[: self.period + 2].copy() if fit and not self.issued else None
     if fit:
       poses = self.stance_window.fit(
-        self, poses, phase, protect_release=self.transfer != "anchors"
+        self,
+        poses,
+        phase,
+        protect_release=self.transfer != "anchors",
+        review=self.transfer in ("review", "checked"),
       )
-    foot_reference = poses.copy() if fit and self.transfer == "force" else None
+    foot_reference = (
+      poses.copy() if fit and self.transfer in ("force", "review", "checked") else None
+    )
     if self.last is not None:
       old = self.last[self.period : self.period + self.period + 2]
     elif self.issued:
@@ -384,10 +393,17 @@ class ContactTrial(DynamicStairPreview):
       )
       poses[:n] = old + weight[:, None] * (poses[:n] - old)
       poses[:n, 3:7] = blended.as_quat(scalar_first=True)
-    if fit and self.transfer == "force":
+    if fit and self.transfer in ("force", "review", "checked"):
       from stance_balance import balance_window
 
-      poses = balance_window(self, poses, phase, foot_reference)
+      projected = balance_window(self, poses, phase, foot_reference)
+      if self.transfer == "checked":
+        from stance_balance import select_contact_window
+
+        projected = select_contact_window(
+          self, poses, projected, phase, foot_reference, source_poses
+        )
+      poses = projected
     self.last = poses
     self.set_window(poses, previous_pose=self.issued[-1] if self.issued else None)
     if not self.issued:

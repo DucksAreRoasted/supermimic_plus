@@ -21,7 +21,7 @@ class StanceWindow:
     self.height_solutions = {}
 
   @staticmethod
-  def landing(planner, side, ankle, rotation, sole):
+  def landing(planner, side, ankle, rotation, sole, *, review=False, previous=None):
     radii = planner.ik.model.geom_size[planner.ik.geom[side], 0, None]
     # Flatten the capsule centers in ankle coordinates, then put the true
     # lowest material point on the observed tread.
@@ -32,32 +32,70 @@ class StanceWindow:
     local = (centers - ankle) @ rotation
     lower = (local[..., :2] - radii[..., None]).min(axis=(0, 1))
     upper = (local[..., :2] + radii[..., None]).max(axis=(0, 1))
-    taps = np.stack(
-      np.meshgrid(
-        np.linspace(lower[0], upper[0], 9), np.linspace(lower[1], upper[1], 3)
-      ),
-      -1,
-    ).reshape(-1, 2)
-    along, across = np.meshgrid(np.arange(-8, 9) * 0.015, [-0.03, 0.0, 0.03])
-    shifts = np.column_stack((along.ravel(), across.ravel()))
-    xy = ankle[:2] + (shifts[:, None] + taps) @ flat[:2, :2].T
-    z, seen = planner.sample(xy)
-    valid = (
-      seen.all(1)
-      & (np.ptp(z, axis=1) <= 0.020)
-      & eligible_footprint(planner.support_region, xy)
+    extent = 12 if review else 8
+    along, across = np.meshgrid(
+      np.arange(-extent, extent + 1) * 0.015, [-0.03, 0.0, 0.03]
     )
+    shifts = np.column_stack((along.ravel(), across.ravel()))
+    centers_xy = ankle[:2] + shifts @ flat[:2, :2].T
+    axes = np.broadcast_to(flat[:2, :2], (len(shifts), 2, 2))
+    if previous is not None:
+      centers_xy = np.vstack((centers_xy, previous[0][:2]))
+      axes = np.concatenate((axes, previous[1][None, :2, :2]))
+
+    def sample(margin):
+      taps = np.stack(
+        np.meshgrid(
+          np.linspace(lower[0] - margin, upper[0] + margin, 9),
+          np.linspace(lower[1] - margin, upper[1] + margin, 3),
+        ),
+        -1,
+      ).reshape(-1, 2)
+      xy = centers_xy[:, None] + np.einsum("nj,cij->cni", taps, axes)
+      z, seen = planner.sample(xy)
+      eligible = eligible_footprint(planner.support_region, xy)
+      valid = seen.all(1) & (np.ptp(z, axis=1) <= 0.020) & eligible
+      return z, seen, valid, eligible
+
+    z, seen, valid, eligible = sample(0.0)
+    bottom = (local[..., 2] - radii).min()
+    if previous is not None:
+      expected = previous[0][2] + bottom
+      disagrees = np.any(seen[-1] & (abs(z[-1] - expected) > 0.020))
+      if not disagrees and not seen[-1].all():
+        # Occlusion does not invalidate a previously observed static tread.
+        z[-1] = expected
+        valid[-1] = eligible[-1]
+      if disagrees:
+        valid[-1] = False
     if not valid.any():
       return None
     # Preserve the intended surface height when the footprint lies near an edge.
     target_z = sole[..., 2].min()
     height = np.median(z, axis=1)
-    cost = np.sum(shifts**2, axis=1) + (height - target_z) ** 2
+    cost = np.sum((centers_xy - ankle[:2]) ** 2, axis=1) + (height - target_z) ** 2
+    if review:
+      # Ground the source XY on its observed tread before moving the foot in XY.
+      # The source swing may still be high at the nominal touchdown frame.
+      patch = 0.015 * np.array([[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]])
+      surface, known = planner.sample(ankle[:2] + patch)
+      if known.all() and np.ptp(surface) <= 0.020:
+        same_tread = valid & (abs(height - np.median(surface)) <= 0.020)
+        if same_tread.any():
+          valid = same_tread
+      # Half a cell on the 6 cm depth map protects against an interpolated lip.
+      # Compare nested footprints; missing outer samples give no extra margin.
+      for margin in (0.015, 0.030):
+        outer, _, supported, _ = sample(margin)
+        safe = valid & supported & (abs(np.median(outer, axis=1) - height) <= 0.020)
+        if safe.any():
+          valid = safe
     best = np.argmin(np.where(valid, cost, np.inf))
-    bottom = (local[..., 2] - radii).min()
-    return np.r_[ankle[:2] + shifts[best] @ flat[:2, :2].T, height[best] - bottom], flat
+    if previous is not None and best == len(valid) - 1:
+      return previous
+    return np.r_[centers_xy[best], height[best] - bottom], flat
 
-  def fit(self, planner, poses, phase, *, protect_release=False):
+  def fit(self, planner, poses, phase, *, protect_release=False, review=False):
     ik = planner.ik
     ankles, rotation, soles = geometry(ik, poses)
     targets, orientations = ankles.copy(), rotation.copy()
@@ -78,9 +116,15 @@ class StanceWindow:
           continue
         i = np.argmin(np.abs(phase - start))
         anchor = self.landing(
-          planner, side, ankles[i, side], rotation[i, side], soles[i, side]
+          planner,
+          side,
+          ankles[i, side],
+          rotation[i, side],
+          soles[i, side],
+          review=review,
+          previous=self.preview.get(key) if review else None,
         )
-      if anchor is None:
+      if anchor is None and not review:
         anchor = self.preview.get(key)
       if anchor is None:
         continue

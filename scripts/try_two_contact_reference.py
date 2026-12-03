@@ -368,7 +368,9 @@ def main():
     "--terrain", nargs="+", choices=["up", "down", "gap"], default=["down", "up", "gap"]
   )
   cli.add_argument(
-    "--transfer", choices=("anchors", "clearance", "force"), default="anchors"
+    "--transfer",
+    choices=("anchors", "clearance", "force", "review", "checked"),
+    default="anchors",
   )
   cli.add_argument("--prefix", type=int, choices=range(0, 41, 4), default=0)
   cli.add_argument("--offset", type=int, nargs="+")

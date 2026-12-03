@@ -183,6 +183,7 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
     p.sample = sensor.sample
   timings, seams, derivatives = [], [], []
   anchors = {}
+  checks = []
   for start in range(0, len(nominal), p.period):
     phase = np.minimum(start + np.arange(p.horizon + 2), len(nominal) - 1)
     if sensor is not None:
@@ -192,6 +193,8 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
     begin = perf_counter()
     p.install_contact_window(nominal[phase].copy(), phase)
     timings.append(1000 * (perf_counter() - begin))
+    if p.last_contact_check is not None:
+      checks.append(dict(start=start, **p.last_contact_check))
     for (side, on, off), (ankle, orientation) in p.stance_window.anchors.items():
       if on <= phase[min(p.period, len(phase) - 1)] and phase[0] < off:
         anchors[f"{side}/{on}/{off}"] = np.r_[ankle, orientation.ravel()].tolist()
@@ -210,6 +213,7 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
     np.asarray(p.issued),
     dict(
       anchors=anchors,
+      **({"contact_checks": checks} if checks else {}),
       median_terrain_pixels=float(np.median(sensor.visible_pixels)) if sensor else None,
       max_seam_pose=max(seams),
       max_seam_velocity=max(derivatives),
@@ -305,8 +309,15 @@ def audit(model, poses):
   def streaks(mask):
     return [max(longest(mask[:, s, level]) for s in range(2)) for level in range(1, 6)]
 
+  knee_ids = [model.joint(f"robot/{side}_knee_joint").id for side in ("left", "right")]
+  knee_step = np.rad2deg(np.abs(np.diff(poses[:, model.jnt_qposadr[knee_ids]], axis=0)))
+  frame, side = np.unravel_index(np.argmax(knee_step), knee_step.shape)
   return dict(
     counts=dict(Counter(states)),
+    knee_step_deg_p95_peak=np.percentile(knee_step.max(axis=1), [95, 100]).tolist(),
+    peak_knee_step=dict(
+      from_frame=int(frame), to_frame=int(frame + 1), side=("left", "right")[side]
+    ),
     root_acceleration_m_s2_p95_peak=np.percentile(
       np.linalg.norm(np.diff(velocity[:, :3], axis=0) / 0.02, axis=1), [95, 100]
     ).tolist(),
@@ -342,14 +353,24 @@ if __name__ == "__main__":
     action="store_true",
     help="Compare the three rolling contact modes on paired camera frames",
   )
+  cli.add_argument(
+    "--compare-review",
+    action="store_true",
+    help="Compare original, reviewed footholds and checked publication on the same depth frames",
+  )
   args = cli.parse_args()
   folder = args.folder
   result = {}
   for direction in ("up", "down"):
     scene = project_scene(folder / direction)
-    if args.compare_transfer:
+    if args.compare_review or args.compare_transfer:
       result[direction] = {}
-      for mode in ("anchors", "clearance", "force"):
+      modes = (
+        ("anchors", "force", "review", "checked")
+        if args.compare_review
+        else ("anchors", "clearance", "force")
+      )
+      for mode in modes:
         _, issued, window = replay(
           folder / direction, scene, camera=True, transfer=mode
         )
@@ -357,7 +378,8 @@ if __name__ == "__main__":
         np.save(folder / direction / f"transfer-{mode}.npy", issued)
         print(direction, mode, result[direction][mode]["audit"], flush=True)
       maps = [entry["window"]["anchors"] for entry in result[direction].values()]
-      if not all(mapping == maps[0] for mapping in maps):
+      groups = (maps[:2], maps[2:]) if args.compare_review else (maps,)
+      if any(mapping != group[0] for group in groups for mapping in group):
         raise ValueError("The transfer comparison changed a landing target")
       continue
     original, corrected, splice = replay(folder / direction, scene)
@@ -371,4 +393,6 @@ if __name__ == "__main__":
     np.save(folder / direction / "rolling-fitted.npy", corrected)
     print(direction, result[direction], flush=True)
   filename = "transfer-paired.json" if args.compare_transfer else "rolling-paired.json"
+  if args.compare_review:
+    filename = "review-paired.json"
   (folder / filename).write_text(json.dumps(result, indent=2))

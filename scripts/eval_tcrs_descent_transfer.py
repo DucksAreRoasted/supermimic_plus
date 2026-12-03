@@ -46,6 +46,12 @@ def feasible(G, rhs, A, b, share=None):
   if sol.status not in (0, 2):
     sol = linprog(**args, method="highs-ipm", options={"presolve": False})
   if sol.status not in (0, 2):
+    # The same force cone in normalized force units can resolve degenerate
+    # contact rays. Scale inequality bounds too, including the minimum load.
+    scale = max(1.0, np.max(np.abs(rhs[:6])))
+    scaled = dict(args, b_eq=rhs[:6] / scale, b_ub=None if cap is None else cap / scale)
+    sol = linprog(**scaled, method="highs-ds", options={"presolve": False})
+  if sol.status not in (0, 2):
     raise RuntimeError(f"Contact LP: {sol.message}")
   return sol.success
 

@@ -164,3 +164,146 @@ def balance_window(planner, poses, phase, foot_reference):
         offsets[i + 1] = offset
         break
   return q
+
+
+def select_contact_window(
+  planner, poses, projected, phase, foot_reference, source_poses
+):
+  """Check the realized post-IK poses before committing the next control period."""
+  from gap_footholds import eligible_footprint
+  from scipy.optimize import linprog
+  from stair_centroidal_preview import generalized_velocities
+
+  ik, dt = planner.ik, planner.dt
+  model, data = ik.model, ik.data
+  # These are exactly the intervals that survive until the following replan,
+  # including its two inherited poses. A longer speculative tail can change.
+  n = min(len(poses), planner.period + 2)
+  if n < 3:
+    return projected
+  dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
+  force_lo, force_hi = model.actuator_forcerange.T
+  mass = np.empty((model.nv, model.nv))
+  jac = np.empty((3, model.nv))
+  anchors = planner.stance_window.preview
+  bw = -model.body_subtreemass[model.body("robot/pelvis").id] * model.opt.gravity[2]
+  ankle_path, orientation_path, reference_sole = geometry(ik, foot_reference)
+  # Only use cached tread heights directly underneath a verified sole footprint.
+  radii = model.geom_size[ik.geom, 0, None]
+  centers = reference_sole[0].copy()
+  centers[..., 2] += radii
+  local = np.einsum(
+    "snkj,sji->snki", centers - ankle_path[0, :, None, None], orientation_path[0]
+  )
+  bottom = (local[..., 2] - radii).min((1, 2))
+  lower = (local[..., :2] - radii[..., None]).min((1, 2))
+  upper = (local[..., :2] + radii[..., None]).max((1, 2))
+
+  legs = ik.daddr.ravel()
+  source_velocity = generalized_velocities(model, source_poses[:n], dt)[:, legs]
+
+  def score(q):
+    _, _, points = geometry(ik, q[:n])
+    z, seen = planner.sample(points[..., :2])
+    for (side, on, off), (center, flat) in anchors.items():
+      xy = (points[:, side, ..., :2] - center[:2]) @ flat[:2, :2]
+      inside = ((xy >= lower[side]) & (xy <= upper[side])).all(-1)
+      use = (
+        inside
+        & ~seen[:, side]
+        & ((phase[:n] >= on - 8) & (phase[:n] < off + 8))[:, None, None]
+      )
+      z[:, side][use] = center[2] + bottom[side]
+      seen[:, side] |= use
+    allowed = eligible_footprint(
+      planner.support_region, points[..., :2].reshape(n, 2, -1, 2)
+    )
+    vel = generalized_velocities(model, q[:n], dt)
+    acc = np.diff(vel, axis=0) / dt
+    accel = np.linalg.norm(acc[:, :3], axis=1)
+    invalid = 0
+    contact_failures = 0
+    for i, acceleration in enumerate(acc, start=1):
+      data.qpos[:] = q[i]
+      data.qvel[:] = (vel[i - 1] + vel[i]) / 2
+      mujoco.mj_forward(model, data)
+      gap = points[i, ..., 2] - z[i]
+      depth = np.any(seen[i] & (gap < -0.005))
+      columns = []
+      for side, capsule, k in np.argwhere(
+        allowed[i, :, None, None] & seen[i] & (gap >= -0.005) & (gap <= 0.015)
+      ):
+        mujoco.mj_jac(
+          model, data, jac, None, points[i, side, capsule, k], ik.ankles[side]
+        )
+        if np.linalg.norm(jac @ data.qvel) <= 0.25:
+          mu = min(0.48, model.geom_friction[ik.geom[side, capsule], 0])
+          columns.extend(
+            np.array([[mu, 0, 1], [-mu, 0, 1], [0, mu, 1], [0, -mu, 1]]) @ jac
+          )
+      feasible = False
+      if columns and not depth:
+        mujoco.mj_fullM(model, data, mass)
+        demand = mass @ acceleration + data.qfrc_bias - data.qfrc_passive
+        wrench = np.asarray(columns).T
+        result = linprog(
+          np.ones(len(columns)),
+          A_eq=wrench[:6],
+          b_eq=demand[:6] / bw,
+          A_ub=np.vstack((-wrench[dofs], wrench[dofs])),
+          b_ub=np.r_[force_hi - demand[dofs], demand[dofs] - force_lo] / bw,
+          bounds=(0, None),
+          method="highs",
+        )
+        feasible = result.success
+      contact_failures += int(not feasible)
+      invalid += int(not feasible or accel[i - 1] > 12.0 + 1.0e-5)
+    foot_error = np.max(np.linalg.norm(points - reference_sole[:n], axis=-1))
+    # Prefer a window satisfying both conditions. When all candidates fail,
+    # penalize the magnitude of a spike as well as the number of failed samples.
+    # Measure injected joint motion relative to the source gait at the same
+    # phase. A 0.25 m leg segment maps an angular step to a displacement scale.
+    edit = dt * (vel[:, legs] - source_velocity)
+    leg_edit = np.abs(edit).max() + np.abs(np.diff(edit, axis=0)).max()
+    cost = (
+      0.25 * leg_edit / 0.01
+      + invalid
+      + np.maximum(0, accel - 12).sum() / 12
+      + contact_failures * 0.5
+      + foot_error / 0.01
+    )
+    return float(cost), int(invalid), int(contact_failures)
+
+  mid = (poses + projected) / 2
+  start = Rotation.from_quat(poses[:, 3:7], scalar_first=True)
+  end = Rotation.from_quat(projected[:, 3:7], scalar_first=True)
+  mid[:, 3:7] = (
+    Rotation.from_rotvec(0.5 * (end * start.inv()).as_rotvec()) * start
+  ).as_quat(scalar_first=True)
+  mid[:2] = poses[:2]
+  # Offer a horizon-wide correction with inherited velocity. Its IK may lose
+  # support near leg extension, so evaluate it using the same final-pose test.
+  smooth = projected.copy()
+  diff = np.diff(np.eye(len(poses)), n=2, axis=0)
+  free = diff[:, 2:]
+  weight = planner.period**4
+  smooth[2:, :3] = np.linalg.solve(
+    np.eye(len(free)) + weight * free.T @ free,
+    projected[2:, :3] - weight * free.T @ (diff[:, :2] @ poses[:2, :3]),
+  )
+  for i in range(2, len(smooth)):
+    for side in (0, 1):
+      planner.solve_leg(smooth[i], side, ankle_path[i, side], orientation_path[i, side])
+  candidates = {
+    "projected": projected,
+    "intermediate": mid,
+    "fitted": poses,
+    "smooth": smooth,
+  }
+  scores = {name: score(q) for name, q in candidates.items()}
+  chosen = min(scores, key=lambda name: (scores[name][1] > 0, scores[name][0]))
+  _, invalid, unsupported = scores[chosen]
+  planner.last_contact_check = dict(
+    candidate=chosen, invalid=invalid, unsupported=unsupported, samples=n - 2
+  )
+  return candidates[chosen]

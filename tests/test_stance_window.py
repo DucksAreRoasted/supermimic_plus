@@ -88,3 +88,50 @@ def test_pelvis_correction_obeys_unilateral_load_at_fixed_clock(monkeypatch):
     assert realized[2] >= -1e-8
     if vertical > 0:
       np.testing.assert_allclose(realized[2], vertical, atol=0.02)
+
+
+def test_reviewed_touchdown_uses_observed_tread_under_source_xy(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stance_window import StanceWindow
+
+  planner = SimpleNamespace(
+    ik=SimpleNamespace(
+      geom=np.array([[0], [0]]),
+      model=SimpleNamespace(geom_size=np.array([[0.02, 0.06, 0]])),
+    ),
+    support_region=None,
+  )
+  # The source ankle is above the lower tread but the elevated, asymmetric
+  # sole would make moving forward onto the higher tread a cheaper edit.
+  ankle = np.array([-0.035, 0.0, 0.15])
+  sole = np.array([[[-0.065, 0.0, 0.10], [0.085, 0.0, 0.10]]])
+  planner.sample = lambda xy: (0.08 * (xy[..., 0] > 0), np.ones(xy.shape[:-1], bool))
+  candidate = StanceWindow.landing(planner, 0, ankle, np.eye(3), sole, review=True)
+  xyz, _ = candidate
+  assert xyz[0] + 0.12 + 0.02 + 0.03 <= 1e-8
+  np.testing.assert_allclose(xyz[2], 0.05)
+  # Keep a verified static tread through occlusion, subject to the support mask.
+  planner.sample = lambda xy: (np.zeros(xy.shape[:-1]), np.zeros(xy.shape[:-1], bool))
+  assert (
+    StanceWindow.landing(
+      planner, 0, ankle, np.eye(3), sole, review=True, previous=candidate
+    )
+    is candidate
+  )
+  planner.support_region = lambda xy: np.full(xy.shape[:-1], -1)
+  assert (
+    StanceWindow.landing(
+      planner, 0, ankle, np.eye(3), sole, review=True, previous=candidate
+    )
+    is None
+  )
+  # A later view that contradicts the cached surface must invalidate it.
+  planner.support_region = None
+  planner.sample = lambda xy: (
+    np.full(xy.shape[:-1], 0.16),
+    np.ones(xy.shape[:-1], bool),
+  )
+  changed, _ = StanceWindow.landing(
+    planner, 0, ankle, np.eye(3), sole, review=True, previous=candidate
+  )
+  np.testing.assert_allclose(changed[2], 0.21)
