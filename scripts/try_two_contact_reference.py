@@ -369,7 +369,7 @@ def main():
   )
   cli.add_argument(
     "--transfer",
-    choices=("anchors", "clearance", "force", "review", "checked"),
+    choices=("anchors", "clearance", "force", "review", "checked", "adaptive"),
     default="anchors",
   )
   cli.add_argument("--prefix", type=int, choices=range(0, 41, 4), default=0)
@@ -380,7 +380,8 @@ def main():
   torch.set_num_threads(1)
   if args.mode == "fit":
     return fit(args)
-  if args.mode == "eval":
+  model = None
+  if args.mode == "eval" and args.transfer != "adaptive":
     ck = torch.load(args.output / "network.pt", weights_only=True, map_location="cpu")
     model = ContactNetwork(ck["state_dim"]).eval()
     model.load_state_dict(ck["model"])

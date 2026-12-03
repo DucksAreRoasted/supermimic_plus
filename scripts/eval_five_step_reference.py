@@ -26,8 +26,10 @@ from supermimic.tasks.terrain_reference import TerrainLegReference
 def project_scene(folder):
   boxes = ElementTree.parse(folder / "scene.xml").findall("./worldbody/geom")
   boxes = [g for g in boxes if g.get("name", "").startswith("level_")]
-  if [g.get("name") for g in boxes] != [f"level_{i}" for i in range(6)]:
-    raise ValueError("Expected the approach and five consecutive treads")
+  if len(boxes) < 2 or [g.get("name") for g in boxes] != [
+    f"level_{i}" for i in range(len(boxes))
+  ]:
+    raise ValueError("Expected consecutive level_0, level_1, ... stair surfaces")
 
   def course(spec):
     floor = next(g for g in spec.geoms if g.type == mujoco.mjtGeom.mjGEOM_PLANE)
@@ -136,6 +138,13 @@ class CameraReplay:
     return z[0].numpy(), known[0].numpy()
 
 
+def tread_ids(model):
+  count = sum(
+    (model.geom(i).name or "").startswith("level_") for i in range(model.ngeom)
+  )
+  return [model.geom(f"level_{i}").id for i in range(count)]
+
+
 def replay(folder, model, *, camera=False, transfer="anchors"):
   # TCRS exports store the 29 joint columns in the teacher's policy order.
   from stair_mppi.minimal_mppi_demo import JOINT_NAMES_POLICY_ORDER
@@ -169,7 +178,7 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
   )
   p.stance_window = StanceWindow(support)
   p.set_leg_geometry()
-  surfaces = [model.geom(f"level_{i}").id for i in range(6)]
+  surfaces = tread_ids(model)
   ctr, size = model.geom_pos[surfaces], model.geom_size[surfaces]
 
   def sample(xy):
@@ -184,14 +193,38 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
   timings, seams, derivatives = [], [], []
   anchors = {}
   checks = []
-  for start in range(0, len(nominal), p.period):
+  start = 0
+  phases = []
+  next_phase = 0.0
+  adaptive = p.adaptive
+  termination = "source_end"
+  while True:
+    p.step = start
+    active = adaptive is not None and adaptive.start is not None
+    if not active and start >= len(nominal):
+      break
+    if active and adaptive.finished and start >= adaptive.start + len(adaptive.poses):
+      termination = "final_step_issued"
+      break
+    if active and start - adaptive.events[-1]["end"] > round(2 / p.dt):
+      termination = "no_verified_foothold"
+      break
     phase = np.minimum(start + np.arange(p.horizon + 2), len(nominal) - 1)
     if sensor is not None:
       for i in range(max(0, start - p.period + 1), start + 1):
-        sensor.observe(model, nominal[i])
+        pose = (
+          (p.issued[i] if i < start else p.last[p.period])
+          if active and i >= adaptive.start
+          else nominal[i]
+        )
+        sensor.observe(model, pose)
     old = p.last
     begin = perf_counter()
-    p.install_contact_window(nominal[phase].copy(), phase)
+    if adaptive is None:
+      p.install_contact_window(nominal[phase].copy(), phase)
+    else:
+      phase = adaptive.window(p, nominal, start if not active else next_phase, start)
+      next_phase = float(phase[p.period])
     timings.append(1000 * (perf_counter() - begin))
     if p.last_contact_check is not None:
       checks.append(dict(start=start, **p.last_contact_check))
@@ -206,13 +239,28 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
         for pair in (old[p.period : p.period + 2], p.last[:2])
       ]
       derivatives.append(float(np.abs(velocities[0] - velocities[1]).max()))
-    p.issued.extend(p.last[: min(p.period, len(nominal) - start)].copy())
+    count = p.period
+    if adaptive is None or adaptive.start is None:
+      count = min(count, len(nominal) - start)
+    elif adaptive.finished:
+      count = min(count, adaptive.start + len(adaptive.poses) - start)
+    p.issued.extend(p.last[:count].copy())
+    phases.extend(phase[:count].tolist())
+    start += count
   np.testing.assert_allclose(p.issued[:2], nominal[:2], atol=1e-12)
   return (
     nominal,
     np.asarray(p.issued),
     dict(
       anchors=anchors,
+      source_phase=phases,
+      termination=termination,
+      **(
+        dict(trigger_frame=adaptive.start, events=adaptive.events, waits=adaptive.waits)
+        if adaptive is not None
+        else {}
+      ),
+      max_window_ms=max(timings),
       **({"contact_checks": checks} if checks else {}),
       median_terrain_pixels=float(np.median(sensor.visible_pixels)) if sensor else None,
       max_seam_pose=max(seams),
@@ -222,15 +270,15 @@ def replay(folder, model, *, camera=False, transfer="anchors"):
   )
 
 
-def audit(model, poses):
-  ids = [model.geom(f"level_{i}").id for i in range(6)]
+def audit(model, poses, *, trace_path=None, dt=0.02):
+  ids = tread_ids(model)
   ctr, size = model.geom_pos[ids], model.geom_size[ids]
   ik = TerrainLegReference(model, None)
   d = ik.data
   dofs = model.jnt_dofadr[model.actuator_trnid[:, 0]]
-  geom = np.zeros((len(poses), 2, 6), bool)
+  geom = np.zeros((len(poses), 2, len(ids)), bool)
   load = geom.copy()
-  velocity = generalized_velocities(model, poses, 0.02)
+  velocity = generalized_velocities(model, poses, dt)
   right_depth = []
   states = []
   failed_constraints = Counter()
@@ -282,7 +330,7 @@ def audit(model, poses):
       states.append("penetration" if depth > 0.005 else "no_contact")
       continue
     mujoco.mj_fullM(model, d, mass)
-    rhs = mass @ ((velocity[i] - velocity[i - 1]) / 0.02) + d.qfrc_bias - d.qfrc_passive
+    rhs = mass @ ((velocity[i] - velocity[i - 1]) / dt) + d.qfrc_bias - d.qfrc_passive
     G = np.array(columns).T
     A = np.vstack((-G[dofs], G[dofs]))
     b = np.r_[
@@ -307,8 +355,12 @@ def audit(model, poses):
         )
 
   def streaks(mask):
-    return [max(longest(mask[:, s, level]) for s in range(2)) for level in range(1, 6)]
+    return [
+      max(longest(mask[:, s, level]) for s in range(2)) for level in range(1, len(ids))
+    ]
 
+  if trace_path is not None:
+    np.savez(trace_path, state=states, whole=geom, load=load, depth=penetration)
   knee_ids = [model.joint(f"robot/{side}_knee_joint").id for side in ("left", "right")]
   knee_step = np.rad2deg(np.abs(np.diff(poses[:, model.jnt_qposadr[knee_ids]], axis=0)))
   frame, side = np.unravel_index(np.argmax(knee_step), knee_step.shape)
@@ -319,7 +371,7 @@ def audit(model, poses):
       from_frame=int(frame), to_frame=int(frame + 1), side=("left", "right")[side]
     ),
     root_acceleration_m_s2_p95_peak=np.percentile(
-      np.linalg.norm(np.diff(velocity[:, :3], axis=0) / 0.02, axis=1), [95, 100]
+      np.linalg.norm(np.diff(velocity[:, :3], axis=0) / dt, axis=1), [95, 100]
     ).tolist(),
     peak_joint_speed_rad_s=float(np.abs(velocity[:, 6:]).max()),
     first_step_right=dict(
@@ -336,7 +388,7 @@ def audit(model, poses):
     geometric_frames=streaks(geom),
     majority_load_frames=streaks(load),
     end_both_feasible_frames=longest(
-      geom[1:-1, :, 5].all(1) & (np.array(states) == "pass")
+      geom[1:-1, :, -1].all(1) & (np.array(states) == "pass")
     ),
   )
 
@@ -358,9 +410,27 @@ if __name__ == "__main__":
     action="store_true",
     help="Compare original, reviewed footholds and checked publication on the same depth frames",
   )
+  cli.add_argument(
+    "--continuous",
+    nargs="+",
+    choices=["anchors", "checked", "adaptive"],
+    help="Evaluate a continuous course with scene.xml and export/ in folder",
+  )
   args = cli.parse_args()
   folder = args.folder
   result = {}
+  if args.continuous:
+    scene = project_scene(folder)
+    for mode in args.continuous:
+      _, issued, window = replay(folder, scene, camera=True, transfer=mode)
+      np.save(folder / f"{mode}.npy", issued)
+      result = dict(
+        audit=audit(scene, issued, trace_path=folder / f"frames-{mode}.npz"),
+        window=window,
+      )
+      (folder / f"{mode}.json").write_text(json.dumps(result, indent=2))
+      print(mode, result["audit"], flush=True)
+    raise SystemExit(0)
   for direction in ("up", "down"):
     scene = project_scene(folder / direction)
     if args.compare_review or args.compare_transfer:

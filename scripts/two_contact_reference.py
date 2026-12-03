@@ -2,6 +2,7 @@
 
 import numpy as np
 import torch
+from adaptive_stair_reference import AdaptiveStairReference
 from gap_footholds import eligible_footprint, sole_corners
 from scipy.interpolate import CubicHermiteSpline
 from scipy.spatial.transform import Rotation
@@ -63,6 +64,7 @@ class ContactTrial(DynamicStairPreview):
     self, clip, arm, network=None, replay=None, prefix=0, *, transfer="anchors"
   ):
     self.last_contact_check = None
+    self.adaptive = AdaptiveStairReference() if transfer == "adaptive" else None
     self.transfer = transfer
     super().__init__(clip, True)
     self.prefix = prefix
@@ -122,7 +124,21 @@ class ContactTrial(DynamicStairPreview):
       return super().adapt(obs, representation, times, aux)
     self.observe_map(aux)
     local = self.step % self.period
-    if not local:
+    if (
+      not local
+      and self.adaptive is not None
+      and self.arm == "full"
+      and self.replay is None
+    ):
+      self.time_window = self.adaptive.window(self, self.raw, self.clock, self.step)
+      self.native = False
+      self.commands[self.step] = dict(
+        kind="edit",
+        phase=self.time_window.copy(),
+        feet=self.targets.copy(),
+        body=self.body_path.copy(),
+      )
+    elif not local:
       now = self.clock
       events = [e for e in self.events if e[0] > now][:2]
       if len(events) == 2:
@@ -361,7 +377,9 @@ class ContactTrial(DynamicStairPreview):
 
   def install_contact_window(self, poses, phase, *, fit=True, hold=False):
     """Publish fitted poses and inherit the realized foot and pelvis paths."""
-    source_poses = poses.copy() if fit and self.transfer == "checked" else None
+    source_poses = (
+      poses.copy() if fit and self.transfer in ("checked", "adaptive") else None
+    )
     self.last_contact_check = None
     old = poses[: self.period + 2].copy() if fit and not self.issued else None
     if fit:
@@ -370,10 +388,12 @@ class ContactTrial(DynamicStairPreview):
         poses,
         phase,
         protect_release=self.transfer != "anchors",
-        review=self.transfer in ("review", "checked"),
+        review=self.transfer in ("review", "checked", "adaptive"),
       )
     foot_reference = (
-      poses.copy() if fit and self.transfer in ("force", "review", "checked") else None
+      poses.copy()
+      if fit and self.transfer in ("force", "review", "checked", "adaptive")
+      else None
     )
     if self.last is not None:
       old = self.last[self.period : self.period + self.period + 2]
@@ -393,11 +413,11 @@ class ContactTrial(DynamicStairPreview):
       )
       poses[:n] = old + weight[:, None] * (poses[:n] - old)
       poses[:n, 3:7] = blended.as_quat(scalar_first=True)
-    if fit and self.transfer in ("force", "review", "checked"):
+    if fit and self.transfer in ("force", "review", "checked", "adaptive"):
       from stance_balance import balance_window
 
       projected = balance_window(self, poses, phase, foot_reference)
-      if self.transfer == "checked":
+      if self.transfer in ("checked", "adaptive"):
         from stance_balance import select_contact_window
 
         projected = select_contact_window(
