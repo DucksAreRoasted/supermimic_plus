@@ -3,7 +3,7 @@
 import numpy as np
 from gap_footholds import eligible_footprint
 from probe_g1_ankle_optimization import geometry
-from scipy.ndimage import minimum_filter1d
+from scipy.ndimage import gaussian_filter1d, minimum_filter1d
 from scipy.spatial.transform import Rotation
 
 
@@ -18,6 +18,7 @@ class StanceWindow:
     self.anchors = {}
     self.preview = {}
     self.leg_solutions = [{}, {}]
+    self.height_solutions = {}
 
   @staticmethod
   def landing(planner, side, ankle, rotation, sole):
@@ -56,7 +57,7 @@ class StanceWindow:
     bottom = (local[..., 2] - radii).min()
     return np.r_[ankle[:2] + shifts[best] @ flat[:2, :2].T, height[best] - bottom], flat
 
-  def fit(self, planner, poses, phase):
+  def fit(self, planner, poses, phase, *, protect_release=False):
     ik = planner.ik
     ankles, rotation, soles = geometry(ik, poses)
     targets, orientations = ankles.copy(), rotation.copy()
@@ -123,6 +124,26 @@ class StanceWindow:
       clearance = np.minimum(distance[:, side] / 6, 1) * 0.012
       deficit = z - bottom[..., None] + clearance[:, None, None, None]
       lift[:, side] = np.maximum(0, np.where(known, deficit, 0).max(axis=(1, 2, 3)))
+      # During toe-off the camera may have lost the near tread. Use only the
+      # portion of that tread previously verified underneath the planted sole.
+      for (foot, _, stop), (anchor, flat) in preview.items() if protect_release else ():
+        if foot != side:
+          continue
+        leaving = (phase >= stop) & (phase < stop + 8)
+        if not leaving.any():
+          continue
+        shape = local[leaving][0]
+        lo = (shape[..., :2] - radii[:, None, None]).min(axis=(0, 1))
+        hi = (shape[..., :2] + radii[:, None, None]).max(axis=(0, 1))
+        tread = anchor[2] + (shape[..., 2] - radii[:, None]).min()
+        relative = (xy[leaving] - anchor[:2]) @ flat[:2, :2]
+        overlap = ((relative >= lo) & (relative <= hi)).all(-1)
+        u = np.minimum((phase[leaving] - stop + 1) / 6, 1)
+        minimum = tread + 0.012 * u**2 * (3 - 2 * u)
+        gap = minimum[:, None, None, None] - bottom[leaving, ..., None]
+        lift[leaving, side] = np.maximum(
+          lift[leaving, side], np.where(overlap, gap, 0).max(axis=(1, 2, 3))
+        )
       lift[distance[:, side] == 0, side] = 0
       targets[:, side, 2] += lift[:, side]
     # Use the two-link reach envelope before IK to avoid straight-knee clipping.
@@ -157,4 +178,80 @@ class StanceWindow:
             pose[joints] = previous
           solutions[side][key] = pose[joints].copy()
     self.leg_solutions = solutions
-    return fitted
+    if not protect_release:
+      return fitted
+
+    from tcrs_descent_refinement import smooth_height_drops
+
+    # A near-straight leg needs a lower hip, while an ankle pitch stop at
+    # toe-off may require raising it. Search both directions at the fixed feet.
+    realized, achieved, _ = geometry(ik, fitted)
+    position_error = np.linalg.norm(realized - targets, axis=-1)
+    angle_error = (
+      Rotation.from_matrix(
+        (orientations @ achieved.transpose(0, 1, 3, 2)).reshape(-1, 3, 3)
+      )
+      .magnitude()
+      .reshape(-1, 2)
+    )
+    error = position_error + 0.12 * angle_error
+    bad = ((distance < 8) & (error > 0.0015)).any(axis=1)
+    if not bad.any():
+      self.height_solutions.clear()
+      return fitted
+
+    def trial_at(i, height):
+      pose = fitted[i].copy()
+      pose[2] += height
+      for side in (0, 1):
+        planner.solve_leg(pose, side, targets[i, side], orientations[i, side])
+      xyz, r, _ = geometry(ik, pose[None])
+      angle = Rotation.from_matrix(
+        orientations[i] @ r[0].transpose(0, 2, 1)
+      ).magnitude()
+      err = np.linalg.norm(xyz[0] - targets[i], axis=-1) + 0.12 * angle
+      return pose, np.max(np.where(distance[i] < 8, err, 0.25 * err))
+
+    preferred = np.zeros(len(poses))
+    cache = {}
+    for i in np.flatnonzero(bad):
+      key = (
+        fitted[i].tobytes(),
+        targets[i].tobytes(),
+        orientations[i].tobytes(),
+        (distance[i] < 8).tobytes(),
+      )
+      if key in self.height_solutions:
+        preferred[i] = self.height_solutions[key]
+      else:
+        best = np.max(np.where(distance[i] < 8, error[i], 0.25 * error[i]))
+        for magnitude in (0.01, 0.02, 0.035, 0.05, 0.07):
+          for height in (magnitude, -magnitude):
+            _, value = trial_at(i, height)
+            if value < best:
+              best, preferred[i] = value, height
+          if best < 0.0008:
+            break
+      cache[key] = preferred[i]
+    self.height_solutions = cache
+    low = np.where(preferred > 0, preferred, -0.07)
+    high = np.where(preferred < 0, preferred, 0.07)
+    target = gaussian_filter1d(preferred, 2)
+    result = fitted.copy()
+    # Smoothing may overshoot the verified height interval of a flexed ankle.
+    # Pin each rejected sample to its tested height and resolve neighbouring heights.
+    while True:
+      heights = smooth_height_drops(low, high, target)
+      rejected = False
+      result[:] = fitted
+      for i in np.flatnonzero(abs(heights) > 0.0001):
+        trial, value = trial_at(i, heights[i])
+        if value < max(
+          0.0015, np.max(np.where(distance[i] < 8, error[i], 0.25 * error[i]))
+        ):
+          result[i] = trial
+        elif low[i] != high[i]:
+          low[i] = high[i] = preferred[i]
+          rejected = True
+      if not rejected:
+        return result

@@ -136,7 +136,7 @@ class CameraReplay:
     return z[0].numpy(), known[0].numpy()
 
 
-def replay(folder, model, *, camera=False):
+def replay(folder, model, *, camera=False, transfer="anchors"):
   # TCRS exports store the 29 joint columns in the teacher's policy order.
   from stair_mppi.minimal_mppi_demo import JOINT_NAMES_POLICY_ORDER
 
@@ -154,7 +154,7 @@ def replay(folder, model, *, camera=False):
       poses[:, ids] = z["joint_pos"]
       result.extend(poses)
   nominal = np.asarray(nominal)
-  p = ContactTrial(None, "full")
+  p = ContactTrial(None, "full", transfer=transfer)
   p.ik = TerrainLegReference(model, None)
   p.address = ids
   p.dt = 0.02
@@ -182,6 +182,7 @@ def replay(folder, model, *, camera=False):
   if sensor is not None:
     p.sample = sensor.sample
   timings, seams, derivatives = [], [], []
+  anchors = {}
   for start in range(0, len(nominal), p.period):
     phase = np.minimum(start + np.arange(p.horizon + 2), len(nominal) - 1)
     if sensor is not None:
@@ -191,6 +192,9 @@ def replay(folder, model, *, camera=False):
     begin = perf_counter()
     p.install_contact_window(nominal[phase].copy(), phase)
     timings.append(1000 * (perf_counter() - begin))
+    for (side, on, off), (ankle, orientation) in p.stance_window.anchors.items():
+      if on <= phase[min(p.period, len(phase) - 1)] and phase[0] < off:
+        anchors[f"{side}/{on}/{off}"] = np.r_[ankle, orientation.ravel()].tolist()
     if old is not None:
       errors = generalized_velocities(model, np.stack([old[p.period], p.last[0]]), 1)
       seams.append(float(np.abs(errors).max()))
@@ -205,6 +209,7 @@ def replay(folder, model, *, camera=False):
     nominal,
     np.asarray(p.issued),
     dict(
+      anchors=anchors,
       median_terrain_pixels=float(np.median(sensor.visible_pixels)) if sensor else None,
       max_seam_pose=max(seams),
       max_seam_velocity=max(derivatives),
@@ -222,6 +227,7 @@ def audit(model, poses):
   geom = np.zeros((len(poses), 2, 6), bool)
   load = geom.copy()
   velocity = generalized_velocities(model, poses, 0.02)
+  right_depth = []
   states = []
   failed_constraints = Counter()
   penetration = []
@@ -235,6 +241,17 @@ def audit(model, poses):
       [0.0] + [-c.dist for c in d.contact if (c.geom1 in ids) != (c.geom2 in ids)]
     )
     penetration.append(depth)
+    right_depth.append(
+      max(
+        [0.0]
+        + [
+          -c.dist
+          for c in d.contact
+          if (c.geom1 in ik.geom[1] and c.geom2 == ids[1])
+          or (c.geom2 in ik.geom[1] and c.geom1 == ids[1])
+        ]
+      )
+    )
     columns, labels = [], []
     for side, foot in enumerate(ik.sole_points()):
       points = foot.reshape(-1, 3)
@@ -290,6 +307,19 @@ def audit(model, poses):
 
   return dict(
     counts=dict(Counter(states)),
+    root_acceleration_m_s2_p95_peak=np.percentile(
+      np.linalg.norm(np.diff(velocity[:, :3], axis=0) / 0.02, axis=1), [95, 100]
+    ).tolist(),
+    peak_joint_speed_rad_s=float(np.abs(velocity[:, 6:]).max()),
+    first_step_right=dict(
+      majority_frames=np.flatnonzero(load[:, 1, 1]).tolist(),
+      peak_pen_35_44_mm=1000 * max(right_depth[34:44])
+      if len(right_depth) >= 35
+      else None,
+      penetrating_frames_35_44=[
+        i for i in range(35, min(45, len(poses) - 1)) if right_depth[i - 1] > 0.005
+      ],
+    ),
     infeasible_breakdown=dict(failed_constraints),
     peak_pen_mm=1000 * max(penetration),
     geometric_frames=streaks(geom),
@@ -307,10 +337,29 @@ if __name__ == "__main__":
     type=Path,
     help="Contains up/down scene.xml and raw/optimized TCRS exports",
   )
-  folder = cli.parse_args().folder
+  cli.add_argument(
+    "--compare-transfer",
+    action="store_true",
+    help="Compare the three rolling contact modes on paired camera frames",
+  )
+  args = cli.parse_args()
+  folder = args.folder
   result = {}
   for direction in ("up", "down"):
     scene = project_scene(folder / direction)
+    if args.compare_transfer:
+      result[direction] = {}
+      for mode in ("anchors", "clearance", "force"):
+        _, issued, window = replay(
+          folder / direction, scene, camera=True, transfer=mode
+        )
+        result[direction][mode] = dict(audit=audit(scene, issued), window=window)
+        np.save(folder / direction / f"transfer-{mode}.npy", issued)
+        print(direction, mode, result[direction][mode]["audit"], flush=True)
+      maps = [entry["window"]["anchors"] for entry in result[direction].values()]
+      if not all(mapping == maps[0] for mapping in maps):
+        raise ValueError("The transfer comparison changed a landing target")
+      continue
     original, corrected, splice = replay(folder / direction, scene)
     result[direction] = dict(
       baseline=audit(scene, original), fitted=audit(scene, corrected), window=splice
@@ -321,4 +370,5 @@ if __name__ == "__main__":
     np.save(folder / direction / "rolling-depth.npy", observed)
     np.save(folder / direction / "rolling-fitted.npy", corrected)
     print(direction, result[direction], flush=True)
-  (folder / "rolling-paired.json").write_text(json.dumps(result, indent=2))
+  filename = "transfer-paired.json" if args.compare_transfer else "rolling-paired.json"
+  (folder / filename).write_text(json.dumps(result, indent=2))

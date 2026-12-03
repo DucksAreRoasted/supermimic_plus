@@ -59,7 +59,10 @@ class ContactNetwork(nn.Module):
 class ContactTrial(DynamicStairPreview):
   """Use live depth for features and the course support mask to veto unsafe landings."""
 
-  def __init__(self, clip, arm, network=None, replay=None, prefix=0):
+  def __init__(
+    self, clip, arm, network=None, replay=None, prefix=0, *, transfer="anchors"
+  ):
+    self.transfer = transfer
     super().__init__(clip, True)
     self.prefix = prefix
     self.rejections = {}
@@ -359,7 +362,10 @@ class ContactTrial(DynamicStairPreview):
     """Publish fitted poses and inherit the realized foot and pelvis paths."""
     old = poses[: self.period + 2].copy() if fit and not self.issued else None
     if fit:
-      poses = self.stance_window.fit(self, poses, phase)
+      poses = self.stance_window.fit(
+        self, poses, phase, protect_release=self.transfer != "anchors"
+      )
+    foot_reference = poses.copy() if fit and self.transfer == "force" else None
     if self.last is not None:
       old = self.last[self.period : self.period + self.period + 2]
     elif self.issued:
@@ -378,6 +384,10 @@ class ContactTrial(DynamicStairPreview):
       )
       poses[:n] = old + weight[:, None] * (poses[:n] - old)
       poses[:n, 3:7] = blended.as_quat(scalar_first=True)
+    if fit and self.transfer == "force":
+      from stance_balance import balance_window
+
+      poses = balance_window(self, poses, phase, foot_reference)
     self.last = poses
     self.set_window(poses, previous_pose=self.issued[-1] if self.issued else None)
     if not self.issued:

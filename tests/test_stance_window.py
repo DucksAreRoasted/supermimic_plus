@@ -68,3 +68,23 @@ def test_shifted_window_inherits_pose_velocity_and_hold_stops(monkeypatch):
     )
   )
   np.testing.assert_allclose(p.last, np.tile(p.last[0], (len(p.last), 1)))
+
+
+def test_pelvis_correction_obeys_unilateral_load_at_fixed_clock(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stance_balance import contact_displacement
+
+  dt = 0.02
+  # One vertical contact; gravity can be balanced, while an unsupported
+  # horizontal acceleration must be removed from the predicted next pose.
+  inertia = np.diag([10.0, 10.0, 10.0, 1.0, 1.0, 1.0])
+  wrench = np.array([[0.0, 0.0, 100.0, 0.0, 0.0, 0.0]]).T
+  desired = np.zeros(6)
+  for vertical in (100.0, -50.0):
+    required = np.array([20.0, 0.0, vertical, 0.0, 0.0, 0.0])
+    delta = contact_displacement(inertia, wrench, required, desired, dt)
+    realized = required + inertia @ delta / dt**2
+    np.testing.assert_allclose(realized[[0, 1, 3, 4, 5]], 0, atol=1e-8)
+    assert realized[2] >= -1e-8
+    if vertical > 0:
+      np.testing.assert_allclose(realized[2], vertical, atol=0.02)

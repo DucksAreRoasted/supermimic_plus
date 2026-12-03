@@ -234,7 +234,8 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
   )
   clip, start = directory / "walk2_subject1.npz", STARTS / case / "starts.npz"
   torch.manual_seed(SEED)
-  p = ContactTrial(clip, arm, network, replay, args.prefix)
+  transfer = getattr(args, "transfer", "anchors")
+  p = ContactTrial(clip, arm, network, replay, args.prefix, transfer=transfer)
   w = torch.load(TEACHER / "reference.pt", map_location="cpu", weights_only=True)
   s = torch.load(
     TEACHER / "whole_body/momentum.pt", map_location="cpu", weights_only=True
@@ -263,6 +264,7 @@ def episode(args, kind, side, offset, arm, network=None, replay=None):
   stats = metrics(p, course, kind)
   stats.update(
     prefix=args.prefix,
+    transfer=transfer,
     terrain=kind,
     offset=offset,
     side=side,
@@ -364,6 +366,9 @@ def main():
   cli.add_argument("--device", default="cuda:0")
   cli.add_argument(
     "--terrain", nargs="+", choices=["up", "down", "gap"], default=["down", "up", "gap"]
+  )
+  cli.add_argument(
+    "--transfer", choices=("anchors", "clearance", "force"), default="anchors"
   )
   cli.add_argument("--prefix", type=int, choices=range(0, 41, 4), default=0)
   cli.add_argument("--offset", type=int, nargs="+")
