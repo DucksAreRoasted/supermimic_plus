@@ -7,6 +7,7 @@ from scipy.interpolate import CubicHermiteSpline
 from scipy.spatial.transform import Rotation
 from stair_dynamic_preview import DynamicStairPreview
 from stair_reference import smooth
+from stance_window import StanceWindow
 from torch import nn
 
 # Each touchdown carries local dx, dy, log time scale, mid-swing lift,
@@ -69,6 +70,10 @@ class ContactTrial(DynamicStairPreview):
     self.commands = {}
     self.last_phase = None
     self.native = True
+
+  def bind(self, sim, command, feet):
+    super().bind(sim, command, feet)
+    self.stance_window = StanceWindow(self.support)
 
   def inputs(self, now, events):
     first, side = events[0][:2]
@@ -315,6 +320,9 @@ class ContactTrial(DynamicStairPreview):
     self.native = cmd["kind"] == "raw"
     if self.native:
       self.last_phase = None
+      self.last = None
+      self.stance_window.anchors.clear()
+      self.stance_window.preview.clear()
       return
     self.time_window = self.last_phase = cmd["phase"]
     self.targets = cmd["feet"]
@@ -324,9 +332,21 @@ class ContactTrial(DynamicStairPreview):
     poses[:, 3:7] /= np.linalg.norm(poses[:, 3:7], axis=1, keepdims=True)
     if self.arm == "full":
       poses[:, :3] = self.body_path
-    for i, pose in enumerate(poses):
-      for side in range(2):
-        self.solve_leg(pose, side, self.targets[i, side], self.rot[ids[i], side])
+    if cmd["kind"] == "continue" and self.arm == "full" and self.last is not None:
+      continuation = np.minimum(np.arange(len(poses)) + self.period, len(self.last) - 1)
+      poses = self.last[continuation].copy()
+    elif cmd["kind"] == "hold" and self.arm == "full":
+      anchor = self.last[self.period] if self.last is not None else self.raw[ids[0]]
+      poses = np.repeat(anchor[None], len(poses), axis=0)
+    else:
+      for i, pose in enumerate(poses):
+        for side in range(2):
+          self.solve_leg(pose, side, self.targets[i, side], self.rot[ids[i], side])
+    if self.arm == "full":
+      self.install_contact_window(
+        poses, self.time_window, fit=cmd["kind"] == "edit", hold=cmd["kind"] == "hold"
+      )
+      return
     self.last = poses
     self.set_window(poses)
     r = Rotation.from_quat(poses[:, 3:7], scalar_first=True)
@@ -334,3 +354,39 @@ class ContactTrial(DynamicStairPreview):
     self.ref.root_ang_vel_w = torch.as_tensor(
       np.vstack([vel, vel[-1]]), device=self.device, dtype=torch.float32
     )
+
+  def install_contact_window(self, poses, phase, *, fit=True, hold=False):
+    """Publish fitted poses and inherit the realized foot and pelvis paths."""
+    old = poses[: self.period + 2].copy() if fit and not self.issued else None
+    if fit:
+      poses = self.stance_window.fit(self, poses, phase)
+    if self.last is not None:
+      old = self.last[self.period : self.period + self.period + 2]
+    elif self.issued:
+      indices = np.clip(self.step + np.arange(self.period + 2), 0, len(self.raw) - 1)
+      old = self.raw[indices]
+    if old is not None and not hold:
+      # Preserve position and the first velocity interval from the preceding preview.
+      n = min(len(poses), len(old))
+      old = old[:n]
+      weight = smooth((np.arange(n) - 1) / max(1, n - 2))
+      rotations = Rotation.from_quat(poses[:n, 3:7], scalar_first=True)
+      prior = Rotation.from_quat(old[:, 3:7], scalar_first=True)
+      blended = (
+        Rotation.from_rotvec(weight[:, None] * (rotations * prior.inv()).as_rotvec())
+        * prior
+      )
+      poses[:n] = old + weight[:, None] * (poses[:n] - old)
+      poses[:n, 3:7] = blended.as_quat(scalar_first=True)
+    self.last = poses
+    self.set_window(poses, previous_pose=self.issued[-1] if self.issued else None)
+    if not self.issued:
+      r = Rotation.from_quat(poses[:, 3:7], scalar_first=True)
+      w = (r[1:] * r[:-1].inv()).as_rotvec() / self.dt
+      self.ref.root_ang_vel_w = torch.as_tensor(
+        np.vstack([w[0], (w[:-1] + w[1:]) / 2, w[-1]]),
+        device=self.device,
+        dtype=torch.float32,
+      )
+    self.targets = self.cache.copy()
+    self.body_path = poses[:, :3].copy()

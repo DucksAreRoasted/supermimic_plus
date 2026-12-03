@@ -21,6 +21,9 @@ class StairContactPreview(StairReference):
     self.residual = np.zeros(4)
     self.generated = []
     self.measured_poses = []
+    self.set_leg_geometry()
+
+  def set_leg_geometry(self):
     ik = self.ik
     ik.data.qpos[:] = ik.model.qpos0
     mujoco.mj_kinematics(ik.model, ik.data)

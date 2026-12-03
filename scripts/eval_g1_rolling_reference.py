@@ -445,19 +445,27 @@ class RollingReference:
       )
     )
 
-  def set_window(self, poses):
+  def set_window(self, poses, previous_pose=None):
     def tensor(a):
       return torch.as_tensor(a, device=self.device, dtype=torch.float32)
 
     self.ref.root_pos_w = tensor(poses[:, :3])
     self.ref.root_quat_w = tensor(poses[:, 3:7])
     self.ref.joint_pos = tensor(poses[:, self.address])
+    history = poses if previous_pose is None else np.vstack([previous_pose, poses])
+    offset = int(previous_pose is not None)
     self.ref.joint_vel = tensor(
-      np.gradient(poses[:, self.address], self.sim.step_dt, axis=0)
+      np.gradient(history[:, self.address], self.sim.step_dt, axis=0)[offset:]
     )
     self.ref.root_lin_vel_w = tensor(
-      np.gradient(poses[:, :3], self.sim.step_dt, axis=0)
+      np.gradient(history[:, :3], self.sim.step_dt, axis=0)[offset:]
     )
+    if previous_pose is not None:
+      rotations = Rotation.from_quat(history[:, 3:7], scalar_first=True)
+      angular = (rotations[1:] * rotations[:-1].inv()).as_rotvec() / self.sim.step_dt
+      self.ref.root_ang_vel_w = tensor(
+        np.vstack([(angular[:-1] + angular[1:]) / 2, angular[-1]])
+      )
     self.ref.motion_ends = torch.tensor([len(poses)], device=self.device)
     xyz, rot, _ = geometry(self.ik, poses)
     self.feet.xyz = tensor(xyz)

@@ -1,0 +1,70 @@
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+
+def test_capsule_radius_clears_edge_and_unknown_surface_is_not_accepted(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from stance_window import StanceWindow
+
+  radius = 0.02
+  ik = SimpleNamespace(
+    geom=np.array([[0], [0]]),
+    model=SimpleNamespace(geom_size=np.array([[radius, 0.06, 0]])),
+  )
+  planner = SimpleNamespace(ik=ik, support_region=None)
+  ankle = np.array([0.075, 0, 0.09])
+  sole = np.array([[[0.015, 0, 0.02], [0.135, 0, 0.02]]])
+  planner.sample = lambda xy: (np.zeros(xy.shape[:-1]), xy[..., 0] >= 0)
+  anchor, flat = StanceWindow.landing(planner, 0, ankle, np.eye(3), sole)
+  assert anchor[0] - 0.06 - radius >= 0
+  np.testing.assert_allclose(anchor[2], 0.07)
+  np.testing.assert_allclose(flat, np.eye(3))
+  planner.sample = lambda xy: (np.zeros(xy.shape[:-1]), np.zeros(xy.shape[:-1], bool))
+  assert StanceWindow.landing(planner, 0, ankle, np.eye(3), sole) is None
+
+
+def test_shifted_window_inherits_pose_velocity_and_hold_stops(monkeypatch):
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+  from two_contact_reference import ContactTrial
+
+  p = ContactTrial(None, "full")
+  p.step = 4
+  raw = np.zeros((20, 8))
+  raw[:, 3:7] = Rotation.from_euler("z", np.arange(20)[:, None] * 0.02).as_quat(
+    scalar_first=True
+  )
+  raw[:, 0] = np.arange(20) ** 2 / 1000
+  p.issued = list(raw[:4])
+  p.last = raw[:12].copy()
+  p.ref = SimpleNamespace()
+  p.sim = SimpleNamespace(step_dt=0.02)
+  p.device = "cpu"
+  p.address = [7]
+  p.ik = None
+  p.feet = SimpleNamespace()
+
+  def fk(_, q):
+    r = Rotation.from_quat(q[:, 3:7], scalar_first=True).as_matrix()
+    return np.tile(q[:, None, :3], (1, 2, 1)), np.tile(r[:, None], (1, 2, 1, 1)), None
+
+  monkeypatch.setattr("eval_g1_rolling_reference.geometry", fk)
+  new = raw[4:16].copy()
+  new[:, 0] += 0.1
+  new[:, 3:7] *= -1
+  p.install_contact_window(new, np.arange(4, 16), fit=False)
+  np.testing.assert_allclose(p.last[:2, :3], raw[4:6, :3])
+  np.testing.assert_allclose(p.ref.root_lin_vel_w[0, 0], (raw[5, 0] - raw[3, 0]) / 0.04)
+  np.testing.assert_allclose(p.ref.root_ang_vel_w[0], [0, 0, 1], atol=1e-6)
+  p.raw = raw
+  p.apply_command(
+    dict(
+      kind="hold",
+      phase=np.full(12, 8.0),
+      feet=p.targets.copy(),
+      body=p.body_path.copy(),
+    )
+  )
+  np.testing.assert_allclose(p.last, np.tile(p.last[0], (len(p.last), 1)))
